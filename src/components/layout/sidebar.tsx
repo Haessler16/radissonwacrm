@@ -9,61 +9,63 @@ import { useTotalUnread } from "@/hooks/use-total-unread";
 import { useUnreadNotifications } from "@/hooks/use-unread-notifications";
 import {
   Bell,
-  Bot,
-  Crown,
-  GitBranch,
+  BookOpen,
+  CalendarDays,
+  FolderOpen,
   LayoutDashboard,
   LogOut,
   MessageSquare,
-  Radio,
   Settings,
   Shield,
   User,
   UserCog,
-  Users,
   UsersRound,
-  Workflow,
   X,
-  Zap,
 } from "lucide-react";
-import type { AccountRole } from "@/lib/auth/roles";
+import type { HotelRole } from "@/lib/hotel/types";
+import { HOTEL_NAV_SECTIONS } from "@/lib/hotel/navigation";
 
-// Per-role chip metadata used in the sidebar's account strip + the
-// Members tab roster. Keeping this near both consumers in a single
-// place avoids drift between the two surfaces — when a designer
-// wants to recolour "agent" rows, this is the one diff.
+// Per-role chip metadata for the account strip. The five hotel roles
+// replace the CRM ones; `Consultar` keeps the quietest treatment because
+// it is read-only.
 const ROLE_CHIP: Record<
-  AccountRole,
-  { icon: typeof Crown; labelKey: string; className: string }
+  HotelRole,
+  { icon: typeof Shield; labelKey: string; className: string }
 > = {
-  owner: {
-    icon: Crown,
-    labelKey: "roleOwner",
-    // Amber: scarce, immutable, "the boss" — gets visual emphasis.
-    className:
-      "border-amber-500/40 bg-amber-500/10 text-amber-300",
-  },
   admin: {
     icon: Shield,
     labelKey: "roleAdmin",
-    // Primary-tinted: significant but not as scarce as owner.
-    className:
-      "border-primary/40 bg-primary/10 text-primary",
+    className: "border-primary/40 bg-primary/10 text-primary",
   },
-  agent: {
+  supervisor: {
+    icon: Shield,
+    labelKey: "roleSupervisor",
+    className: "border-sky-500/40 bg-sky-500/10 text-sky-300",
+  },
+  events: {
+    icon: CalendarDays,
+    labelKey: "roleEvents",
+    className: "border-amber-500/40 bg-amber-500/10 text-amber-300",
+  },
+  receptionist: {
     icon: UserCog,
-    labelKey: "roleAgent",
-    // Neutral slate: the operational default.
-    className:
-      "border-border bg-muted text-foreground",
+    labelKey: "roleReceptionist",
+    className: "border-border bg-muted text-foreground",
   },
   viewer: {
     icon: User,
     labelKey: "roleViewer",
-    // Muted slate: read-only role; visually quieter than agent.
-    className:
-      "border-border bg-card text-muted-foreground",
+    className: "border-border bg-card text-muted-foreground",
   },
+};
+
+/** Icon lookup for `HOTEL_NAV_SECTIONS[].icon` (the domain stays framework-free). */
+const NAV_ICONS: Record<string, typeof LayoutDashboard> = {
+  MessageSquare,
+  LayoutDashboard,
+  BookOpen,
+  FolderOpen,
+  Settings,
 };
 import {
   Avatar,
@@ -82,28 +84,12 @@ interface NavItem {
   href: string;
   labelKey: string;
   icon: typeof LayoutDashboard;
-  /**
-   * When true, the nav row renders a small "Beta" chip after the label.
-   * Purely informational — doesn't affect routing or access.
-   */
-  beta?: boolean;
 }
 
-const navItems: NavItem[] = [
-  { href: "/dashboard", labelKey: "dashboard", icon: LayoutDashboard },
-  { href: "/inbox", labelKey: "inbox", icon: MessageSquare },
-  { href: "/notifications", labelKey: "notifications", icon: Bell },
-  { href: "/contacts", labelKey: "contacts", icon: Users },
-  { href: "/pipelines", labelKey: "pipelines", icon: GitBranch },
-  { href: "/broadcasts", labelKey: "broadcasts", icon: Radio },
-  { href: "/automations", labelKey: "automations", icon: Zap },
-  { href: "/flows", labelKey: "flows", icon: Workflow, beta: true },
-  { href: "/agents", labelKey: "aiAgents", icon: Bot },
-];
-
-const bottomNavItems = [
-  { href: "/settings", labelKey: "settings", icon: Settings },
-];
+// The CRM sections (pipelines, broadcasts, automations, flows, agents) are
+// removed from the menu: they are out of the MVP scope (Fase 7 of
+// `adaptation-plan.md`). The routes still exist, so nothing breaks.
+const bottomNavItems: NavItem[] = [];
 
 interface SidebarProps {
   /** Controlled on mobile by the Header's hamburger button. Ignored on lg+. */
@@ -116,7 +102,20 @@ import { useTranslations } from "next-intl";
 export function Sidebar({ open = false, onClose }: SidebarProps) {
   const t = useTranslations("Sidebar");
   const pathname = usePathname();
-  const { profile, profileLoading, account, accountRole, signOut } = useAuth();
+  const { profile, profileLoading, account, hotelRole, can, signOut } = useAuth();
+
+  // Sections the role may see. Visibility only — the server guard and RLS
+  // are the real barriers.
+  const navItems: NavItem[] = [
+    ...HOTEL_NAV_SECTIONS.filter((section) => can(section.permission)).map(
+      (section) => ({
+        href: section.href,
+        labelKey: section.labelKey,
+        icon: NAV_ICONS[section.icon] ?? MessageSquare,
+      }),
+    ),
+    { href: "/notifications", labelKey: "notifications", icon: Bell },
+  ];
   const totalUnread = useTotalUnread();
   const unreadNotifications = useUnreadNotifications();
   // Only surface the account-name strip when it actually carries
@@ -237,14 +236,6 @@ export function Sidebar({ open = false, onClose }: SidebarProps) {
                   >
                     <item.icon className="h-4 w-4" />
                     <span className="flex-1">{t(item.labelKey as string)}</span>
-                    {item.beta && (
-                      <span
-                        aria-label={t("beta")}
-                        className="rounded-full border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-amber-300"
-                      >
-                        {t("beta")}
-                      </span>
-                    )}
                     {showUnreadDot && (
                       <span
                         aria-label={t("unreadConversations", { count: totalUnread })}
@@ -268,6 +259,8 @@ export function Sidebar({ open = false, onClose }: SidebarProps) {
             })}
           </ul>
 
+          {bottomNavItems.length > 0 && (
+            <>
           <div className="my-4 border-t border-border" />
 
           <ul className="flex flex-col gap-1">
@@ -291,6 +284,8 @@ export function Sidebar({ open = false, onClose }: SidebarProps) {
               );
             })}
           </ul>
+            </>
+          )}
         </nav>
 
         {/* User section */}
@@ -310,13 +305,11 @@ export function Sidebar({ open = false, onClose }: SidebarProps) {
               <span className="truncate" title={account.name}>
                 {account.name}
               </span>
-              {accountRole ? (
-                // Always render the chip — owners used to be
-                // invisible here, which made them indistinguishable
-                // from admins at a glance. Now everyone sees their
-                // role (with a colour cue) regardless of tier.
+              {hotelRole ? (
+                // Always render the chip — everyone sees their role
+                // (with a colour cue) regardless of tier.
                 (() => {
-                  const meta = ROLE_CHIP[accountRole];
+                  const meta = ROLE_CHIP[hotelRole];
                   const Icon = meta.icon;
                   return (
                     <span

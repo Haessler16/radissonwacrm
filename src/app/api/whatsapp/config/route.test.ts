@@ -80,7 +80,12 @@ vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(async () => supabaseMock),
 }))
 
-const serviceRole = vi.hoisted(() => ({ lookups: 0 }))
+const serviceRole = vi.hoisted(() => ({
+  lookups: 0,
+  // When set, the credential read itself answers with this error — the
+  // shape a missing column grant (42501) produces after migration 071.
+  readError: null as { message: string } | null,
+}))
 
 vi.mock('@supabase/supabase-js', () => ({
   createClient: vi.fn(() => ({
@@ -109,10 +114,13 @@ vi.mock('@supabase/supabase-js', () => ({
         if (table === 'whatsapp_config') configUpdates.push(patch)
         return b
       })
-      b.maybeSingle = vi.fn(async () => ({
-        data: table === 'whatsapp_config' && selectedSecret ? storedConfig : null,
-        error: null,
-      }))
+      b.maybeSingle = vi.fn(async () => {
+        const isCredentialRead = table === 'whatsapp_config' && selectedSecret
+        return {
+          data: isCredentialRead ? storedConfig : null,
+          error: isCredentialRead ? serviceRole.readError : null,
+        }
+      })
       b.then = (resolve: (v: unknown) => unknown) => resolve({ data: null, error: null })
       return b
     }),
@@ -135,6 +143,9 @@ vi.mock('@/lib/whatsapp/meta-api', () => meta)
 
 import { DELETE, GET, POST } from './route'
 import { __resetRateLimitForTests } from '@/lib/rate-limit'
+import { decrypt } from '@/lib/whatsapp/encryption'
+
+const decryptMock = vi.mocked(decrypt)
 
 function saveConfig(overrides: Record<string, unknown> = {}) {
   return POST(
@@ -173,7 +184,9 @@ beforeEach(() => {
   serviceRoleConfigScopes.length = 0
   userClientConfigWrites = 0
   serviceRole.lookups = 0
+  serviceRole.readError = null
   supabaseMock = makeSupabaseMock()
+  decryptMock.mockImplementation(() => 'plaintext-token')
   for (const fn of Object.values(meta)) fn.mockClear()
 })
 
@@ -314,5 +327,56 @@ describe('GET /api/whatsapp/config', () => {
     expect(body.connected).toBe(true)
     expect(JSON.stringify(body)).not.toContain('plaintext-token')
     expect(JSON.stringify(body)).not.toContain('enc-token')
+  })
+
+  // The three ways the shared credential reader can fail. GET answers 200 for
+  // all of them so the UI can render a message instead of a 500; these tests
+  // pin which `reason` each one maps to.
+  describe('credential failures from loadMetaCredentials', () => {
+    it('maps a missing config to reason no_config', async () => {
+      storedConfig = null
+
+      const res = await GET()
+      const body = await res.json()
+
+      expect(res.status).toBe(200)
+      expect(body).toMatchObject({ connected: false, reason: 'no_config' })
+      expect(body.needs_reset).toBeUndefined()
+      expect(meta.verifyPhoneNumber).not.toHaveBeenCalled()
+      expect(meta.getSubscribedApps).not.toHaveBeenCalled()
+    })
+
+    it('maps a corrupted token to reason token_corrupted with needs_reset', async () => {
+      storedConfig = STORED_CONFIG
+      decryptMock.mockImplementation(() => {
+        throw new Error('Encrypted value failed authentication')
+      })
+
+      const res = await GET()
+      const body = await res.json()
+
+      expect(res.status).toBe(200)
+      expect(body).toMatchObject({
+        connected: false,
+        reason: 'token_corrupted',
+        needs_reset: true,
+      })
+      expect(meta.verifyPhoneNumber).not.toHaveBeenCalled()
+    })
+
+    it('maps a failed read to reason db_error', async () => {
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      storedConfig = STORED_CONFIG
+      serviceRole.readError = { message: 'permission denied for table whatsapp_config' }
+
+      const res = await GET()
+      const body = await res.json()
+
+      expect(res.status).toBe(200)
+      expect(body).toMatchObject({ connected: false, reason: 'db_error' })
+      expect(body.needs_reset).toBeUndefined()
+      expect(meta.verifyPhoneNumber).not.toHaveBeenCalled()
+      consoleError.mockRestore()
+    })
   })
 })

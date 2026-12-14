@@ -20,6 +20,17 @@ import {
   isAccountRole,
   type AccountRole,
 } from "@/lib/auth/roles";
+import {
+  hasCapability,
+  resolveHotelRole,
+  type CapabilityContext,
+} from "@/lib/hotel/capabilities";
+import { isHotelDepartment } from "@/lib/hotel/departments";
+import type {
+  HotelDepartment,
+  HotelPermission,
+  HotelRole,
+} from "@/lib/hotel/types";
 
 interface Profile {
   id: string;
@@ -35,6 +46,10 @@ interface Profile {
   beta_features: string[];
   account_id: string | null;
   account_role: AccountRole | null;
+  /** Migration 072. Null until the hotel migration is applied. */
+  hotel_role: HotelRole | null;
+  /** Departments the user works in. Empty before migration 072. */
+  departments: HotelDepartment[];
 }
 
 interface AccountSummary {
@@ -130,6 +145,23 @@ interface AuthContextValue {
   canEditSettings: boolean;
   /** True if the caller can send messages and edit operational data (agent+). */
   canSendMessages: boolean;
+
+  // ----------------------------------------------------------
+  // Hotel domain (migration 072, Ficha 02)
+  // ----------------------------------------------------------
+
+  /**
+   * Hotel role. Falls back to the legacy role mapping while migration 072
+   * is not applied (`agent` → `receptionist`).
+   */
+  hotelRole: HotelRole;
+  /** Departments of the caller. Empty when the columns are not migrated. */
+  departments: HotelDepartment[];
+  /**
+   * Capability check for UI visibility only. The server guard
+   * (`requireCapability`) and RLS are the authority.
+   */
+  can: (permission: HotelPermission, resource?: CapabilityContext) => boolean;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -152,7 +184,15 @@ interface ProfileRow {
   beta_features: string[] | null;
   account_id: string | null;
   account_role: string | null;
+  hotel_role?: string | null;
+  departments?: string[] | null;
 }
+
+// Columns from migration 072. Selecting them on an older database fails
+// with 42703/PGRST204, so `fetchProfile` falls back to the legacy list
+// instead of losing the whole profile (issue #471 pattern).
+const PROFILE_COLUMNS = "id, full_name, email, avatar_url, role, beta_features, account_id, account_role";
+const PROFILE_COLUMNS_HOTEL = `${PROFILE_COLUMNS}, hotel_role, departments`;
 
 /**
  * AuthProvider — wrap this around the dashboard layout.
@@ -188,14 +228,38 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     lastFetchedUserIdRef.current = userId;
     try {
       let data: ProfileRow | null = null;
+      type ProfileResult = {
+        data: ProfileRow | null;
+        error: {
+          message: string;
+          details?: string | null;
+          hint?: string | null;
+          code?: string;
+        } | null;
+      };
       for (let attempt = 1; ; attempt++) {
-        const result = await supabase
+        const full = await supabase
           .from("profiles")
-          .select(
-            "id, full_name, email, avatar_url, role, beta_features, account_id, account_role",
-          )
+          .select(PROFILE_COLUMNS_HOTEL)
           .eq("user_id", userId)
           .maybeSingle();
+        let result = full as unknown as ProfileResult;
+
+        // Hotel columns missing (migration 072 not applied yet): retry
+        // with the legacy column list once, then continue normally.
+        if (result.error) {
+          const legacy = await supabase
+            .from("profiles")
+            .select(PROFILE_COLUMNS)
+            .eq("user_id", userId)
+            .maybeSingle();
+          if (!legacy.error) {
+            result = {
+              data: legacy.data as unknown as ProfileRow | null,
+              error: null,
+            };
+          }
+        }
 
         if (!result.error) {
           data = result.data;
@@ -280,6 +344,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           beta_features: data.beta_features ?? [],
           account_id: data.account_id ?? null,
           account_role: accountRole,
+          hotel_role: (data.hotel_role as HotelRole | null | undefined) ?? null,
+          departments: (data.departments ?? []).filter(isHotelDepartment),
         });
         setAccount(accountRow);
         if (!data.account_id || !accountRole) {
@@ -413,6 +479,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [profile?.account_role, profile?.account_id]);
 
+  // Hotel context, derived once per profile change. Unknown roles fall
+  // back to `viewer` (least privilege) rather than to an admin default.
+  const hotel = useMemo(() => {
+    const hotelRole = resolveHotelRole(profile?.hotel_role, profile?.account_role);
+    const departments = profile?.departments ?? [];
+    return {
+      hotelRole,
+      departments,
+      can: (permission: HotelPermission, resource: CapabilityContext = {}) =>
+        hasCapability(hotelRole, permission, { ...resource, departments }),
+    };
+  }, [profile?.hotel_role, profile?.departments, profile?.account_role]);
+
   // Signed out is not a broken account — the shell redirects to /login
   // before anything reads this.
   const accountStatus: AccountStatus = !user
@@ -439,6 +518,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         accountStatus,
         accountStatusDetail: statusDetail,
         ...derived,
+        ...hotel,
       }}
     >
       {children}
@@ -481,6 +561,9 @@ export function useAuth(): AuthContextValue {
       canManageMembers: false,
       canEditSettings: false,
       canSendMessages: false,
+      hotelRole: "viewer",
+      departments: [],
+      can: () => false,
     };
   }
   return ctx;

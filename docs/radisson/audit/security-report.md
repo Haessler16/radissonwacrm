@@ -23,7 +23,7 @@
 | SEC-09 | `is_account_member` ordinal não expressa âmbito | High (de desenho) | Confirmado |
 | SEC-10 | Migrações `050` e `056` ausentes — risco de drift | Low | Confirmado |
 | SEC-11 | `conversations.assigned_agent_id` sem FK | Low | Confirmado |
-| SEC-12 | Nenhum teste E2E ou de RLS | Low | Confirmado |
+| SEC-12 | Nenhum teste E2E ou de RLS | Low | **Mitigado em 2026-12-14** — `npm run test:rls`, 30 testes |
 | SEC-13 | `role` legado em `profiles` | Informational | Confirmado |
 | SEC-14 | Conversa pode ser fechada sem motivo nem autor registrado | Low | Confirmado |
 | SEC-15 | Política de leitura de `avatars` só permite o próprio usuário | Informational | Confirmado |
@@ -370,12 +370,32 @@ WHERE c.assigned_agent_id IS NOT NULL AND u.id IS NULL;
 ### SEC-12 — Nenhum teste E2E ou de RLS
 
 **Severidade:** Low
-**Estado:** Confirmado
-**Arquivo:** `vitest.config.ts`; ausência de `playwright.config`; ausência de testes de banco
+**Estado:** **Mitigado em 2026-12-14** (Fase 1.4)
+**Arquivo:** `src/lib/security/rls-suite.test.ts`, `scripts/rls-suite.mjs`, `npm run test:rls`
 
-**Impacto:** os testes cobrem funções puras com dublês. Nenhum prova que a RLS bloqueia. A migração de papéis (a maior mudança de segurança do projeto) não teria rede.
+**Impacto (histórico):** os testes cobriam funções puras com dublês. Nada provava que a RLS bloqueia. A migração de papéis não tinha rede.
 
-**Recomendação:** antes de `071_hotel_capabilities.sql`, criar suíte de RLS (pgTAP ou script Node com duas contas tentando acesso cruzado). É pré-requisito, não extra.
+**O que foi feito:** suíte de integração que fala com Postgres + GoTrue + PostgREST reais da stack local. Cria cinco usuários fictícios em duas contas, usa tokens de sessão reais e exercita as políticas atuais (072–074). Fica fora do `npm test` (30 testes ignorados) e roda com `npm run test:rls`.
+
+**Verificado por execução (2026-12-14, duas execuções seguidas):** 30/30 testes verdes em ~1,2 s cada.
+
+| Verificação | Resultado |
+|---|---|
+| Conta A lê, por filtro explícito, 0 linhas de conta B em `conversations`, `contacts`, `messages`, `ai_knowledge_documents`, `hotel_documents`, `hotel_audit_events`, `whatsapp_config` | ✅ |
+| Conta A não escreve conversa nem documento em conta B (RLS 42501) | ✅ |
+| `match_ai_knowledge_fts` com `p_account_id` de outra conta | ✅ 0 linhas |
+| `has_capability` com conta estrangeira | ✅ `false` |
+| `conversation.read` — Consulta lê 2, Eventos lê 1 (só `events`), Recepcionista lê 1 (só `reception`) | ✅ |
+| `conversation.reply` — Recepcionista grava mensagem própria; Eventos é recusado na recepção; Consulta é recusada; ninguém grava em nome de outro | ✅ |
+| `conversation.supervise` — `true` para admin e para Eventos no próprio departamento; `false` para Eventos na recepção, Recepcionista e Consulta | ✅ |
+| Exclusão de conversa: Recepcionista não apaga; Admin apaga | ✅ |
+| Conhecimento: rascunho fora do RAG; `staff` invisível ao Consulta; RAG devolve 1 trecho aprovado | ✅ |
+| Documentos: Eventos vê 1 (o seu), Consulta vê 0, conta B vê 0 dos de A | ✅ |
+| Auditoria: Admin vê 1, Eventos vê 0, conta B vê 0 da conta A | ✅ |
+| SEC-04: Consulta lê colunas seguras de `whatsapp_config` e recebe 42501 em `access_token`; `ai_configs.api_key` recusado | ✅ |
+| Autoelevação: `hotel_role`/`departments` do próprio perfil recusados; `full_name` continua editável | ✅ |
+
+**Pendente (registrado em `docs/radisson/rls-testing.md`):** a suíte cobre tabelas e as RPCs de conhecimento/capacidade, não cada Route Handler nem as políticas de Storage; não roda em CI (não há workflow novo); a confirmação da migração 032 em ambiente alvo continua sendo o item 1.2.
 
 ---
 

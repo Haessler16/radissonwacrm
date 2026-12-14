@@ -513,7 +513,7 @@ Cada fase termina com critério de aceite verificável. Nenhuma fase começa sem
 | 1.1 | ~~Ler o corpo das 5 funções~~ — **feito nesta auditoria.** Todas validam; ver `security-report.md` §2.6 |
 | 1.2 | Confirmar quais migrações estão aplicadas no banco alvo, em especial a 032 — o cabeçalho dela diz que nunca rodou em banco vivo |
 | 1.3 | ~~Grants por coluna em `whatsapp_config` e `ai_configs`~~ — **feito em 2026-12-14**, migração 071, verificada na stack local: viewer recebe 42501 e o formulário continua lendo |
-| 1.4 | Suíte de teste de RLS com duas contas |
+| 1.4 | ~~Suíte de teste de RLS com duas contas~~ — **feito em 2026-12-14**: `npm run test:rls`, 30 testes, duas execuções verdes. Ver `security-report.md` SEC-12
 
 **Aceite:** teste prova que conta A não lê recurso de conta B em todas as rotas e RPCs. Grants por coluna aplicados. Suíte de RLS verde.
 
