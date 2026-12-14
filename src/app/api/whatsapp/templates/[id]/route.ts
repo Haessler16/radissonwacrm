@@ -1,10 +1,10 @@
 import { NextResponse } from 'next/server'
+import { loadMetaCredentials } from '@/lib/whatsapp/credentials'
 import {
   ForbiddenError,
   UnauthorizedError,
   toErrorResponse,
 } from '@/lib/auth/account'
-import { decrypt } from '@/lib/whatsapp/encryption'
 import {
   deleteMessageTemplate,
   editMessageTemplate,
@@ -144,18 +144,14 @@ export async function PATCH(request: Request, context: TemplateIdContext) {
     }
 
     if (!isDryRun()) {
-      const { data: config, error: configError } = await supabase
-        .from('whatsapp_config')
-        .select('*')
-        .eq('account_id', accountId)
-        .single()
-      if (configError || !config) {
+      const creds = await loadMetaCredentials(accountId)
+      if (!creds.ok) {
         return NextResponse.json(
           { error: t('common.whatsappNotConfiguredDot') },
           { status: 400 },
         )
       }
-      const accessToken = decrypt(config.access_token)
+      const accessToken = creds.credentials.accessToken
 
       // Media headers (image/video/document) need a fresh Resumable-Upload
       // handle on every edit (Meta replaces components wholesale). Derive
@@ -257,21 +253,17 @@ export async function DELETE(_request: Request, context: TemplateIdContext) {
     }
 
     if (existing.meta_template_id && !isDryRun()) {
-      const { data: config, error: configError } = await supabase
-        .from('whatsapp_config')
-        .select('*')
-        .eq('account_id', accountId)
-        .single()
-      if (configError || !config || !config.waba_id) {
+      const creds = await loadMetaCredentials(accountId)
+      if (!creds.ok || !creds.credentials.wabaId) {
         return NextResponse.json(
           { error: t('templates.notConfiguredDelete') },
           { status: 400 },
         )
       }
-      const accessToken = decrypt(config.access_token)
+      const { accessToken, wabaId } = creds.credentials
       try {
         await deleteMessageTemplate({
-          wabaId: config.waba_id,
+          wabaId,
           accessToken,
           name: existing.name,
           metaTemplateId: existing.meta_template_id,

@@ -15,6 +15,22 @@ vi.mock('@/lib/api/v1/contacts', () => ({
   findOrCreateContact: vi.fn(async () => ({ id: 'c1' })),
 }));
 
+// SEC-04 (migration 071): the credential row is read with the service-role
+// client, not with the `db` argument. `makeDb()` fills this holder.
+const adminConfig = vi.hoisted(() => ({ data: null as unknown }));
+vi.mock('@/lib/whatsapp/admin-client', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          single: async () => ({ data: adminConfig.data, error: null }),
+          maybeSingle: async () => ({ data: adminConfig.data, error: null }),
+        }),
+      }),
+    }),
+  }),
+}));
+
 // These assertions all fire in the pure validation prologue, before
 // any Supabase call — a bare stub is enough.
 const db = {} as SupabaseClient;
@@ -58,6 +74,7 @@ function makeDb(rpcResult: { data: unknown; error: unknown }) {
     // broadcast_recipients insert) is ever reached — it must not be.
     usedDirectInsert: 0,
   };
+  adminConfig.data = { phone_number_id: 'pn-1', access_token: 'enc' };
   const database = {
     from(table: string) {
       if (table === 'whatsapp_config') {

@@ -35,6 +35,20 @@ vi.mock('@/lib/auth/account', () => ({
   }),
 }))
 
+// Since migration 071 (SEC-04) the stored key is read with the service-role
+// client; `api_key` is not in the column grant for `authenticated`.
+vi.mock('@/lib/ai/admin-client', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({ data: h.stored, error: null }),
+        }),
+      }),
+    }),
+  }),
+}))
+
 vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: (value: string) => `plain:${value}`,
 }))

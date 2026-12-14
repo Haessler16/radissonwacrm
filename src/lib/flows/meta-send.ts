@@ -9,7 +9,7 @@ import {
   type MetaSendResult,
 } from '@/lib/whatsapp/meta-api'
 import type { InteractiveMessagePayload } from '@/lib/whatsapp/interactive'
-import { decrypt } from '@/lib/whatsapp/encryption'
+import { loadMetaCredentials } from '@/lib/whatsapp/credentials'
 import {
   persistBotMessage,
   resolveEngineRecipient,
@@ -30,20 +30,17 @@ const t = getT('LibErrors')
  * auto-reply's typing indicator) reuse it rather than growing a copy.
  */
 export async function loadAccountMetaCredentials(
-  db: ReturnType<typeof supabaseAdmin>,
   accountId: string,
 ): Promise<{ phoneNumberId: string; accessToken: string }> {
-  const { data: config, error: configErr } = await db
-    .from('whatsapp_config')
-    .select('phone_number_id, access_token')
-    .eq('account_id', accountId)
-    .single()
-  if (configErr || !config) {
+  // Same reader as every other send path (lib/whatsapp/credentials): since
+  // migration 071 `access_token` is not readable by `authenticated`.
+  const creds = await loadMetaCredentials(accountId)
+  if (!creds.ok) {
     throw new Error(t('send.notConfigured'))
   }
   return {
-    phoneNumberId: config.phone_number_id,
-    accessToken: decrypt(config.access_token),
+    phoneNumberId: creds.credentials.phoneNumberId,
+    accessToken: creds.credentials.accessToken,
   }
 }
 
@@ -69,7 +66,7 @@ async function engineSendBase(
 
   const recipient = await resolveEngineRecipient(db, args)
 
-  const creds = await loadAccountMetaCredentials(db, args.accountId)
+  const creds = await loadAccountMetaCredentials(args.accountId)
 
   const waMessageId = await sendWithPhoneVariants(
     db,

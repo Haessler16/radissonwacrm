@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { supabaseAdmin } from '@/lib/ai/admin-client'
 import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
 import { loadEmbeddingsKey } from '@/lib/ai/config'
@@ -34,8 +35,10 @@ export async function POST() {
       )
     }
 
+    // SEC-04 (migration 071): the embeddings key is not readable by
+    // `authenticated`, so the config row is loaded with the service role.
     const { key: embeddingsApiKey, corrupt } = await loadEmbeddingsKey(
-      supabase,
+      supabaseAdmin(),
       accountId,
     )
     // The whole point of Reindex is usually to backfill embeddings — so

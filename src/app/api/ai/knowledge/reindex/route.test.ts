@@ -34,6 +34,12 @@ vi.mock('@/lib/auth/account', () => ({
   }),
 }))
 
+// `loadEmbeddingsKey` is mocked below, so the service-role client it now
+// receives (migration 071 / SEC-04) is never used for a query.
+vi.mock('@/lib/ai/admin-client', () => ({
+  supabaseAdmin: () => ({ from: () => ({}) }),
+}))
+
 vi.mock('@/lib/ai/config', () => ({
   loadEmbeddingsKey: async () => ({ key: 'sk-embed', corrupt: h.corrupt }),
 }))

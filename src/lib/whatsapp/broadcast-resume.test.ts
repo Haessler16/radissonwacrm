@@ -14,6 +14,22 @@ vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: (v: string) => `decrypted:${v}`,
 }));
 
+// SEC-04 (migration 071): the credential row is read with the service-role
+// client, not with the `db` argument. `planDb()` fills this holder.
+const adminConfig = vi.hoisted(() => ({ data: null as unknown }));
+vi.mock('@/lib/whatsapp/admin-client', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          single: async () => ({ data: adminConfig.data, error: null }),
+          maybeSingle: async () => ({ data: adminConfig.data, error: null }),
+        }),
+      }),
+    }),
+  }),
+}));
+
 // ============================================================
 // Claim / release — the mutex that stops a double-send.
 // ============================================================
@@ -142,6 +158,7 @@ interface PlanWrites {
 }
 
 function planDb(fx: PlanFixture, writes: PlanWrites = {}): SupabaseClient {
+  adminConfig.data = fx.config;
   return {
     from(table: string) {
       let range: [number, number] | null = null;

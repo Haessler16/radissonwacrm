@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { supabaseAdmin } from '@/lib/ai/admin-client'
 import {
   getCurrentAccount,
   requireRole,
@@ -28,9 +29,12 @@ function bad(message: string) {
  */
 export async function GET() {
   try {
-    const { supabase, accountId } = await getCurrentAccount()
+    const { accountId } = await getCurrentAccount()
 
-    const { data, error } = await supabase
+    // SEC-04 (migration 071): `api_key` / `embeddings_api_key` are outside
+    // the column-level grant for `authenticated`. The keys are read only to
+    // derive the `has_*` flags below and never reach the client.
+    const { data, error } = await supabaseAdmin()
       .from('ai_configs')
       // `api_key` is selected only to derive `has_key` — it is stripped
       // out below and never returned to the client.
@@ -134,7 +138,7 @@ export async function POST(request: Request) {
     const clearEmbeddingsKey = body.embeddings_api_key === null
 
     // Reuse the stored key when the form didn't send a fresh one.
-    const { data: existing } = await supabase
+    const { data: existing } = await supabaseAdmin()
       .from('ai_configs')
       .select('id, provider, model, base_url, api_key')
       .eq('account_id', accountId)

@@ -9,6 +9,25 @@ vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: (v: string) => v,
 }))
 
+// The send path reads the credential through the shared reader, which uses
+// the service-role client (SEC-04 / migration 071).
+vi.mock('@/lib/whatsapp/credentials', () => ({
+  loadMetaCredentials: async () => ({
+    ok: true,
+    credentials: {
+      id: 'cfg-1',
+      phoneNumberId: 'pn-1',
+      wabaId: 'waba-1',
+      status: 'connected',
+      registeredAt: null,
+      subscribedAppsAt: null,
+      lastRegistrationError: null,
+      accessToken: 'enc-token',
+      storedAccessToken: 'enc-token',
+    },
+  }),
+}))
+
 vi.mock('./admin-client', () => ({
   supabaseAdmin: () => ({
     from(table: string) {

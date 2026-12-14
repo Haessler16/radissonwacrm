@@ -87,7 +87,16 @@ vi.mock('@supabase/supabase-js', () => ({
     from: vi.fn((table: string) => {
       serviceRole.lookups += 1
       const b: Record<string, unknown> = {}
-      for (const m of ['select', 'neq']) b[m] = vi.fn(() => b)
+      // GET /api/whatsapp/config reads the credential row with the
+      // service-role client since migration 071 (SEC-04). Distinguish it
+      // from the phone_number_id ownership claim, which selects
+      // `account_id` and must still come back empty.
+      let selectedSecret = false
+      b.select = vi.fn((cols?: string) => {
+        if (typeof cols === 'string' && cols.includes('access_token')) selectedSecret = true
+        return b
+      })
+      b.neq = vi.fn(() => b)
       b.eq = vi.fn((column: string, value: unknown) => {
         if (table === 'whatsapp_config') serviceRoleConfigScopes.push([column, value])
         return b
@@ -100,7 +109,10 @@ vi.mock('@supabase/supabase-js', () => ({
         if (table === 'whatsapp_config') configUpdates.push(patch)
         return b
       })
-      b.maybeSingle = vi.fn(async () => ({ data: null, error: null }))
+      b.maybeSingle = vi.fn(async () => ({
+        data: table === 'whatsapp_config' && selectedSecret ? storedConfig : null,
+        error: null,
+      }))
       b.then = (resolve: (v: unknown) => unknown) => resolve({ data: null, error: null })
       return b
     }),

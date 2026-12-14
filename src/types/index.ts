@@ -302,7 +302,13 @@ export interface WhatsAppConfig {
   user_id: string;
   phone_number_id: string;
   waba_id?: string;
-  access_token: string;
+  /**
+   * Never sent to the browser. Since migration 071 (SEC-04) the
+   * `authenticated` role has no SELECT on this column, and the settings form
+   * only ever renders a mask; the server decrypts it with the service-role
+   * client when it calls Meta.
+   */
+  access_token?: string;
   verify_token?: string;
   status: 'connected' | 'disconnected';
   connected_at?: string;

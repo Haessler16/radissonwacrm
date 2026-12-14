@@ -25,6 +25,21 @@ vi.mock('@/lib/auth/account', async () => {
   }
 })
 
+// Since migration 071 (SEC-04) the credential row is read with the
+// service-role client, because `access_token` is not in the column grant
+// for `authenticated`. Same fixture as the RLS-scoped client above.
+vi.mock('@/lib/whatsapp/admin-client', () => ({
+  supabaseAdmin: () => ({
+    from: () => {
+      const b: Record<string, unknown> = {}
+      b.select = () => b
+      b.eq = () => b
+      b.maybeSingle = async () => ({ data: storedConfig, error: null })
+      return b
+    },
+  }),
+}))
+
 vi.mock('@/lib/whatsapp/encryption', () => ({ decrypt: (v: string) => `plain:${v}` }))
 vi.mock('@/lib/whatsapp/meta-api', () => ({
   getPhoneNumberHealth: (args: unknown) => getPhoneNumberHealth(args),

@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { getSessionUser, resolveProfileAccountId } from '@/lib/auth/session-user'
-import { decrypt } from '@/lib/whatsapp/encryption'
+import { loadMetaCredentials } from '@/lib/whatsapp/credentials'
 import {
   getSubscribedApps,
   verifyPhoneNumber,
@@ -50,33 +50,35 @@ export async function GET() {
     })
   }
 
-  const { data: config } = await supabase
-    .from('whatsapp_config')
-    .select('*')
-    .eq('account_id', accountId)
-    .maybeSingle()
-
-  if (!config) {
-    return NextResponse.json({
-      live: false,
-      checks: { config_exists: false },
-      message: t('whatsappConfig.noConfigShort'),
-    })
+  const creds = await loadMetaCredentials(accountId)
+  if (!creds.ok) {
+    // A saved-but-unopenable token is a distinct state from "no config":
+    // the row exists and the settings reset button is the way out.
+    return creds.reason === 'token_corrupted'
+      ? NextResponse.json({
+          live: false,
+          checks: {
+            config_exists: true,
+            token_decryptable: false,
+          },
+          message: t('whatsappConfig.tokenUndecryptable'),
+        })
+      : NextResponse.json({
+          live: false,
+          checks: { config_exists: false },
+          message: t('whatsappConfig.noConfigShort'),
+        })
   }
 
-  let accessToken: string
-  try {
-    accessToken = decrypt(config.access_token)
-  } catch {
-    return NextResponse.json({
-      live: false,
-      checks: {
-        config_exists: true,
-        token_decryptable: false,
-      },
-      message:
-        t('whatsappConfig.tokenUndecryptable'),
-    })
+  const accessToken = creds.credentials.accessToken
+  // This diagnostic also reports the registration timestamps, which is why
+  // the shared reader returns more than the token.
+  const config = {
+    phone_number_id: creds.credentials.phoneNumberId,
+    waba_id: creds.credentials.wabaId,
+    registered_at: creds.credentials.registeredAt,
+    subscribed_apps_at: creds.credentials.subscribedAppsAt,
+    last_registration_error: creds.credentials.lastRegistrationError,
   }
 
   const checks: {

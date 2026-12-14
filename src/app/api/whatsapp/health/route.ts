@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { getCurrentAccount, toErrorResponse } from '@/lib/auth/account'
-import { decrypt } from '@/lib/whatsapp/encryption'
+import { loadMetaCredentials } from '@/lib/whatsapp/credentials'
 import { getPhoneNumberHealth } from '@/lib/whatsapp/meta-api'
 import {
   parseMessagingLimit,
@@ -23,26 +23,27 @@ const EMPTY: Omit<PhoneHealth, 'state'> = {
 
 export async function GET() {
   try {
-    const { supabase, accountId, userId } = await getCurrentAccount()
+    const { accountId, userId } = await getCurrentAccount()
 
     const limit = checkRateLimit(`whatsapp-health:${userId}`, RATE_LIMITS.whatsappHealth)
     if (!limit.success) return rateLimitResponse(limit)
 
-    const { data: config } = await supabase
-      .from('whatsapp_config')
-      .select('phone_number_id, access_token, status')
-      .eq('account_id', accountId)
-      .maybeSingle()
+    const creds = await loadMetaCredentials(accountId)
+    if (!creds.ok) {
+      // A corrupted token is a different state from "not connected": the
+      // number is saved but unusable, which is what the settings banner says.
+      return creds.reason === 'token_corrupted'
+        ? reply({ state: 'unavailable', ...EMPTY })
+        : reply({ state: 'disconnected', ...EMPTY })
+    }
 
-    if (!config || config.status !== 'connected' || !config.phone_number_id) {
+    const { phoneNumberId, accessToken, status } = creds.credentials
+    if (status !== 'connected') {
       return reply({ state: 'disconnected', ...EMPTY })
     }
 
     try {
-      const info = await getPhoneNumberHealth({
-        phoneNumberId: config.phone_number_id,
-        accessToken: decrypt(config.access_token),
-      })
+      const info = await getPhoneNumberHealth({ phoneNumberId, accessToken })
       return reply({
         state: 'connected',
         displayPhoneNumber: info.display_phone_number ?? null,

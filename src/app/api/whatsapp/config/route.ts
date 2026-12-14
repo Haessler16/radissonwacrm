@@ -25,7 +25,8 @@ import {
   isNumericMetaId,
   phoneNumberBelongsToWaba,
 } from '@/lib/whatsapp/waba-pairing'
-import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
+import { encrypt } from '@/lib/whatsapp/encryption'
+import { loadMetaCredentials } from '@/lib/whatsapp/credentials'
 import { resolveVerifyTokenForSave } from '@/lib/whatsapp/verify-token'
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
 import { getT } from '@/lib/i18n/translate'
@@ -99,21 +100,28 @@ export async function GET() {
       )
     }
 
-    const { data: config, error: configError } = await supabase
-      .from('whatsapp_config')
-      .select('phone_number_id, waba_id, access_token, status')
-      .eq('account_id', accountId)
-      .maybeSingle()
+    const creds = await loadMetaCredentials(accountId)
 
-    if (configError) {
-      console.error('Error fetching whatsapp_config:', configError)
-      return NextResponse.json(
-        { connected: false, reason: 'db_error', message: t('whatsappConfig.fetchFailed') },
-        { status: 200 }
-      )
-    }
-
-    if (!config) {
+    if (!creds.ok) {
+      if (creds.reason === 'read_failed') {
+        return NextResponse.json(
+          { connected: false, reason: 'db_error', message: t('whatsappConfig.fetchFailed') },
+          { status: 200 }
+        )
+      }
+      if (creds.reason === 'token_corrupted') {
+        // The key changed (or was never consistent across envs).
+        return NextResponse.json(
+          {
+            connected: false,
+            reason: 'token_corrupted',
+            needs_reset: true,
+            message:
+              t('whatsappConfig.tokenCorrupted'),
+          },
+          { status: 200 }
+        )
+      }
       return NextResponse.json(
         {
           connected: false,
@@ -124,36 +132,19 @@ export async function GET() {
       )
     }
 
-    // Try to decrypt the stored token with the current ENCRYPTION_KEY.
-    // If this fails, the key changed (or was never consistent across envs).
-    let accessToken: string
-    try {
-      accessToken = decrypt(config.access_token)
-    } catch (err) {
-      console.error('[whatsapp/config GET] Token decryption failed:', err)
-      return NextResponse.json(
-        {
-          connected: false,
-          reason: 'token_corrupted',
-          needs_reset: true,
-          message:
-            t('whatsappConfig.tokenCorrupted'),
-        },
-        { status: 200 }
-      )
-    }
+    const { phoneNumberId, wabaId, accessToken } = creds.credentials
 
     // Validate credentials against Meta
     let phoneInfo
     try {
       phoneInfo = await verifyPhoneNumber({
-        phoneNumberId: config.phone_number_id,
+        phoneNumberId,
         accessToken,
       })
     } catch (err) {
       const explained = explainMetaError(err, 'verify_number', {
-        phoneNumberId: config.phone_number_id,
-        wabaId: config.waba_id,
+        phoneNumberId,
+        wabaId,
       })
       console.error('[whatsapp/config GET] Meta API verification failed:', explained.metaMessage)
       return NextResponse.json(
@@ -178,9 +169,9 @@ export async function GET() {
       app_id_match: boolean | null
       error?: string
     } = { checked: false, subscribed: null, app_id_match: null }
-    if (config.waba_id) {
+    if (wabaId) {
       try {
-        const subs = await getSubscribedApps({ wabaId: config.waba_id, accessToken })
+        const subs = await getSubscribedApps({ wabaId, accessToken })
         const state = appSubscriptionState(subs, process.env.META_APP_ID)
         wabaSubscription = {
           checked: true,
@@ -188,7 +179,7 @@ export async function GET() {
           app_id_match: state.appIdMatch,
         }
       } catch (err) {
-        const explained = explainMetaError(err, 'subscribed_apps', { wabaId: config.waba_id })
+        const explained = explainMetaError(err, 'subscribed_apps', { wabaId })
         wabaSubscription = {
           checked: true,
           subscribed: null,

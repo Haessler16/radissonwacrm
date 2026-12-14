@@ -73,6 +73,29 @@ vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(async () => supabaseMock),
 }))
 
+// Since migration 071 (SEC-04) the WABA credentials are read with the
+// service-role client; the same fake serves both.
+vi.mock('@/lib/whatsapp/admin-client', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({
+            data: {
+              id: 'cfg-1',
+              phone_number_id: 'PNID-1',
+              waba_id: 'WABA-1',
+              access_token: 'enc-token',
+              status: 'connected',
+            },
+            error: null,
+          }),
+        }),
+      }),
+    }),
+  }),
+}))
+
 vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: vi.fn(() => 'plaintext-token'),
   encrypt: vi.fn(() => 'enc'),

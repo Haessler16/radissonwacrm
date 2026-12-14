@@ -1,7 +1,13 @@
+// Next.js 16 renamed the `middleware` file convention to `proxy`.
+// Same behaviour and same API (NextRequest/NextResponse, config.matcher);
+// only the file name and the exported function name changed. Proxy runs on
+// the Node.js runtime by default in 16, so the `runtime` option is not set
+// here — setting it would throw.
+// See node_modules/next/dist/docs/01-app/03-api-reference/03-file-conventions/proxy.md
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   let supabaseResponse = NextResponse.next({ request })
 
   const supabase = createServerClient(
@@ -71,7 +77,7 @@ export async function middleware(request: NextRequest) {
 
   // Protected pages - redirect to login if not authenticated
   // Every top-level route under src/app/(dashboard)/ belongs here —
-  // middleware.test.ts reads that directory and fails on a missing one.
+  // proxy.test.ts reads that directory and fails on a missing one.
   const protectedPaths = ['/dashboard', '/inbox', '/contacts', '/pipelines', '/broadcasts', '/automations', '/flows', '/agents', '/notifications', '/settings']
   if (!user && protectedPaths.some(path => request.nextUrl.pathname.startsWith(path))) {
     const url = request.nextUrl.clone()

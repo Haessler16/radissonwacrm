@@ -182,14 +182,35 @@ vi.mock('@/lib/whatsapp/encryption', () => ({
   isLegacyFormat: () => false,
 }));
 
+// The send path reads the credential through the shared reader, which uses
+// the service-role client (SEC-04 / migration 071). `sendPathDb()` fills the
+// holder below.
+vi.mock('@/lib/whatsapp/credentials', () => ({
+  loadMetaCredentials: async () =>
+    adminConfig.data
+      ? { ok: true, credentials: adminConfig.data }
+      : { ok: false, reason: 'not_configured' },
+}));
+
+// The credential row is read with the service-role client since migration 071
+// (SEC-04): `access_token` is not in the column grant for `authenticated`.
+// `sendPathDb()` fills this holder for each test.
+const adminConfig = vi.hoisted(() => ({ data: null as unknown }));
+
 vi.mock('@/lib/flows/admin-client', () => ({
-  // Only used for the best-effort "pause active flow run" write.
   supabaseAdmin: () => ({
-    from: () => ({
-      update: () => ({
-        eq: () => ({ eq: () => ({ eq: async () => ({ error: null }) }) }),
-      }),
-    }),
+    from: () => {
+      const b: Record<string, unknown> = {};
+      // Credential read: select().eq().single().
+      b.select = () => b;
+      b.eq = () => b;
+      b.single = async () => ({ data: adminConfig.data, error: null });
+      b.maybeSingle = b.single;
+      // Best-effort "pause active flow run" write: update().eq().eq().eq().
+      b.update = () => b;
+      b.then = (resolve: (v: unknown) => unknown) => resolve({ error: null });
+      return b;
+    },
   }),
 }));
 
@@ -218,10 +239,16 @@ function sendPathDb(
     id: 'cv-1',
     contact,
   };
-  const config = {
+  adminConfig.data = {
     id: 'cfg-1',
-    phone_number_id: 'pn-1',
-    access_token: 'token',
+    phoneNumberId: 'pn-1',
+    wabaId: null,
+    status: 'connected',
+    registeredAt: null,
+    subscribedAppsAt: null,
+    lastRegistrationError: null,
+    accessToken: 'token',
+    storedAccessToken: 'token',
   };
 
   return {
@@ -242,7 +269,9 @@ function sendPathDb(
           if (table === 'conversations') {
             return { data: conversation, error: null };
           }
-          if (table === 'whatsapp_config') return { data: config, error: null };
+          if (table === 'whatsapp_config') {
+            return { data: adminConfig.data, error: null };
+          }
           if (table === 'messages') {
             return { data: { id: 'msg-1' }, error: null };
           }

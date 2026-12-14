@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { supabaseAdmin } from '@/lib/ai/admin-client'
 import {
   getCurrentAccount,
   requireRole,
@@ -80,8 +81,10 @@ export async function PATCH(request: Request, { params }: Params) {
     if (!updated) return NextResponse.json({ error: t('common.notFound') }, { status: 404 })
 
     if (content !== undefined) {
+      // SEC-04 (migration 071): the embeddings key is not readable by
+      // `authenticated`, so the config row is loaded with the service role.
       const { key: embeddingsApiKey, corrupt } = await loadEmbeddingsKey(
-        supabase,
+        supabaseAdmin(),
         accountId,
       )
       let ingest: IngestResult

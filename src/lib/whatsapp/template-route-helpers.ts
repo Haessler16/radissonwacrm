@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server';
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { loadMetaCredentials } from '@/lib/whatsapp/credentials';
 import { requireRole, type AccountContext } from '@/lib/auth/account';
-import { decrypt } from '@/lib/whatsapp/encryption';
 import type { TemplatePayload } from '@/lib/whatsapp/template-validators';
 import {
   checkRateLimit,
@@ -76,16 +75,11 @@ export function templatePayloadColumns(payload: TemplatePayload) {
 
 /** WABA id + decrypted token from whatsapp_config (400 if missing). */
 export async function loadWabaCredentials(
-  supabase: SupabaseClient,
   accountId: string
 ): Promise<{ ok: true; wabaId: string; accessToken: string } | Failure> {
-  const { data: config, error: configError } = await supabase
-    .from('whatsapp_config')
-    .select('*')
-    .eq('account_id', accountId)
-    .single();
+  const creds = await loadMetaCredentials(accountId);
 
-  if (configError || !config) {
+  if (!creds.ok) {
     return {
       ok: false,
       response: NextResponse.json(
@@ -95,7 +89,7 @@ export async function loadWabaCredentials(
     };
   }
 
-  if (!config.waba_id) {
+  if (!creds.credentials.wabaId) {
     return {
       ok: false,
       response: NextResponse.json(
@@ -107,7 +101,7 @@ export async function loadWabaCredentials(
 
   return {
     ok: true,
-    wabaId: config.waba_id,
-    accessToken: decrypt(config.access_token),
+    wabaId: creds.credentials.wabaId,
+    accessToken: creds.credentials.accessToken,
   };
 }

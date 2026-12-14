@@ -143,12 +143,46 @@ vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(async () => supabaseMock),
 }))
 
+// The credential read goes through the shared reader, which uses the
+// service-role client (SEC-04 / migration 071).
+vi.mock('@/lib/whatsapp/admin-client', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          maybeSingle: async () => ({
+            data: {
+              id: 'cfg-1',
+              phone_number_id: 'PNID-1',
+              waba_id: 'WABA-1',
+              access_token: 'enc-token',
+              status: 'connected',
+            },
+            error: null,
+          }),
+        }),
+      }),
+    }),
+  }),
+}))
+
 vi.mock('@/lib/flows/admin-client', () => ({
   supabaseAdmin: () => ({
     from: () => {
       const b: Record<string, unknown> = {}
       const chain = () => b
       for (const m of ['update', 'eq', 'select']) b[m] = vi.fn(chain)
+      // The credential read now goes through the service role (migration
+      // 071 / SEC-04), since `access_token` is not in the column grant for
+      // `authenticated`. Same fixture as the RLS-scoped client below.
+      b.single = vi.fn(async () => ({
+        data: {
+          id: 'cfg-1',
+          phone_number_id: 'PNID-1',
+          access_token: 'enc-token',
+        },
+        error: null,
+      }))
       b.then = (resolve: (v: unknown) => unknown) =>
         resolve({ data: null, error: null })
       return b

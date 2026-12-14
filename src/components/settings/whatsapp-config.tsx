@@ -149,9 +149,16 @@ export function WhatsAppConfig() {
       // account sees the same saved configuration. UNIQUE(account_id)
       // on the table guarantees the .maybeSingle() return type
       // remains accurate.
+      // Explicit columns, not `*`: since migration 071 (SEC-04) the
+      // `authenticated` role has no SELECT on `access_token`, and PostgREST
+      // expands `*` to every column — a `select('*')` here fails with 42501.
+      // Nothing on this screen reads the token: the field is always masked
+      // and the server decrypts it for the health check.
       const { data, error } = await supabase
         .from('whatsapp_config')
-        .select('*')
+        .select(
+          'id, account_id, user_id, phone_number_id, waba_id, verify_token, status, connected_at, registered_at, subscribed_apps_at, last_registration_error, mirror_inbound_media, created_at, updated_at',
+        )
         .eq('account_id', acctId)
         .maybeSingle();
 

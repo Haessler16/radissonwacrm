@@ -95,6 +95,12 @@ vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(async () => supabaseMock),
 }))
 
+// Since migration 071 (SEC-04) the Meta credential is read with the
+// service-role client; the same fake serves both.
+vi.mock('@/lib/whatsapp/admin-client', () => ({
+  supabaseAdmin: () => supabaseMock,
+}))
+
 vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: vi.fn(() => 'plaintext-token'),
   encrypt: vi.fn(() => 'enc-token'),

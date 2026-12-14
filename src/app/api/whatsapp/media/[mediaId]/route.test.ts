@@ -42,6 +42,25 @@ vi.mock('@/lib/supabase/server', () => ({
   }),
 }))
 
+// Since migration 071 (SEC-04) the Meta credential is read with the
+// service-role client; `access_token` is not in the column grant for
+// `authenticated`.
+vi.mock('@/lib/whatsapp/admin-client', () => ({
+  supabaseAdmin: () => ({
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          single: async () => ({ data: { access_token: 'enc-token' }, error: null }),
+          maybeSingle: async () => ({
+            data: { id: 'cfg-1', phone_number_id: 'pn-1', access_token: 'enc-token', status: 'connected' },
+            error: null,
+          }),
+        }),
+      }),
+    }),
+  }),
+}))
+
 vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: (value: string) => `plain-${value}`,
 }))
