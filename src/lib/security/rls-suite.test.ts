@@ -25,7 +25,35 @@
  * No real guest data is used.
  */
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+
+const mockAuth = vi.hoisted(() => ({ token: '', userId: '' }))
+
+// The mock-inbound route reads the session through the Next server helper.
+// In this suite we have a real Supabase access token, so back the helper
+// with a real RLS-scoped client carrying that token and the user id.
+vi.mock('@/lib/supabase/server', async () => {
+  const { createClient } = await import('@supabase/supabase-js')
+  return {
+    createClient: async () => {
+      const client = createClient(
+        process.env.NEXT_PUBLIC_SUPABASE_URL!,
+        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+        {
+          global: {
+            headers: { Authorization: `Bearer ${mockAuth.token}` },
+          },
+          auth: { persistSession: false, autoRefreshToken: false },
+        },
+      )
+      client.auth.getUser = async () =>
+        ({ data: { user: { id: mockAuth.userId } }, error: null }) as Awaited<
+          ReturnType<typeof client.auth.getUser>
+        >
+      return client
+    },
+  }
+})
 
 const BASE = (process.env.RLS_SUPABASE_URL ?? 'http://127.0.0.1:54321').replace(/\/$/, '')
 const ANON = process.env.RLS_ANON_KEY ?? ''
@@ -1166,6 +1194,84 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
       })
       expect(status.status).toBeGreaterThanOrEqual(400)
     })
+  })
+
+  describe('POST /api/dev/mock/inbound', () => {
+    it('validates payload, rejects a foreign account and deduplicates by wamid', async () => {
+      process.env.NEXT_PUBLIC_SUPABASE_URL = BASE
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = ANON
+      process.env.SUPABASE_SERVICE_ROLE_KEY = SERVICE
+      process.env.ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+      process.env.META_APP_SECRET = 'rls-suite-meta-secret'
+      process.env.WHATSAPP_PROVIDER = 'mock'
+
+      const { encrypt } = await import('@/lib/whatsapp/encryption')
+      const mockPhoneNumberId = `PNIDMOCK${RUN_ID}`
+      const configPatch = await api(
+        `/rest/v1/whatsapp_config?account_id=eq.${accountA}`,
+        {
+          token: SERVICE,
+          method: 'PATCH',
+          body: {
+            phone_number_id: mockPhoneNumberId,
+            access_token: encrypt('mock'),
+            status: 'connected',
+          },
+        },
+      )
+      expect(configPatch.status).toBeLessThan(400)
+
+      mockAuth.token = tokens.ownerA
+      mockAuth.userId = ids.ownerA
+      const { POST } = await import('@/app/api/dev/mock/inbound/route')
+      const post = (body: unknown) =>
+        POST(
+          new Request('http://127.0.0.1/api/dev/mock/inbound', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+        )
+
+      const from = `+55119${RUN_ID.slice(-8)}9`
+      const wamid = `wamid.mock.rls.${RUN_ID}`
+      const payload = {
+        from,
+        name: 'Hóspede Mock RLS',
+        text: 'Olá, recepção',
+        wamid,
+      }
+
+      const invalid = await post({ from: 'abc' })
+      expect(invalid.status).toBe(400)
+
+      const foreign = await post({ ...payload, account_id: accountB })
+      expect(foreign.status).toBe(403)
+
+      const first = await post({ ...payload, account_id: accountA })
+      expect(first.status).toBe(200)
+
+      const replay = await post({ ...payload, account_id: accountA })
+      expect(replay.status).toBe(200)
+
+      const messages = await api(
+        `/rest/v1/messages?select=id&message_id=eq.${wamid}`,
+        { token: SERVICE },
+      )
+      expect(rows(messages)).toHaveLength(1)
+
+      const contacts = await api(
+        `/rest/v1/contacts?select=id&account_id=eq.${accountA}&phone=eq.${from.replace('+', '')}`,
+        { token: SERVICE },
+      )
+      expect(rows(contacts)).toHaveLength(1)
+      const conversations = await api(
+        `/rest/v1/conversations?select=last_inbound_at&account_id=eq.${accountA}&contact_id=eq.${rows(contacts)[0].id}`,
+        { token: SERVICE },
+      )
+      const lastInbound = Date.parse(String(rows(conversations)[0]?.last_inbound_at ?? ''))
+      expect(lastInbound).toBeGreaterThan(Date.now() - 60_000)
+    }, 60_000)
   })
 })
 

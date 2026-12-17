@@ -38,10 +38,11 @@ import {
 // across reloads and sessions (device-scoped, like the theme prefs).
 const CONTACT_PANEL_STORAGE_KEY = "wacrm:inbox:contact-panel-open";
 
-// The width at which the contact panel fits beside the thread, matching the
-// `lg:` prefix on its wrapper below (Tailwind's `lg` is 64rem). Kept next to
-// the wrapper's breakpoint so the two can't quietly drift apart.
-const CONTACT_PANEL_MEDIA_QUERY = "(min-width: 64rem)";
+// The width at which the contact panel fits beside the list and the thread,
+// matching the `xl:` prefix on its wrapper below (Tailwind's `xl` is 80rem).
+// Below this the thread would get too narrow once the sidebar and list take
+// their fixed widths; tablet/small-laptop viewports use the details sheet.
+const CONTACT_PANEL_MEDIA_QUERY = "(min-width: 80rem)";
 
 // `useSearchParams` (the `?c=<id>` deep link below) requires a Suspense
 // boundary or the production build bails to CSR and errors out. Thin
@@ -754,10 +755,10 @@ function InboxPageInner() {
 
         {/* Right panel: Contact sidebar — desktop only, and only when the
             agent hasn't collapsed it via the thread-header toggle (#258).
-            Below `lg` it isn't rendered at all (`panelFits`), so the
+            Below `xl` it isn't rendered at all (`panelFits`), so the
             toggle — which is itself desktop-only — never affects it. */}
         {contactPanelOpen && panelFits && (
-          <div className="hidden lg:block">
+          <div className="hidden w-72 shrink-0 border-l border-border xl:block">
             <ContactSidebar
               contact={activeContact}
               conversation={activeConversation}
@@ -775,7 +776,7 @@ function InboxPageInner() {
       <Sheet open={detailsOpen && hasActiveConv} onOpenChange={setDetailsOpen}>
         <SheetContent
           side="right"
-          className="w-full max-w-sm p-0 sm:max-w-md"
+          className="w-full max-w-sm p-0 data-[side=right]:w-full data-[side=right]:sm:max-w-md"
         >
           <SheetHeader className="sr-only">
             <SheetTitle>{tHotel("sidebar.title")}</SheetTitle>

@@ -123,6 +123,25 @@ describe('mock provider', () => {
       content: { kind: 'text', text: 'Preciso de estacionamento' },
     })
   })
+
+  it('defaults the inbound payload timestamp to now, not the Unix epoch', () => {
+    const before = Math.floor(Date.now() / 1000)
+    const payload = MockWhatsAppProvider.inboundPayload({
+      from: '5511999999999',
+      text: 'Olá',
+    }) as {
+      entry: {
+        changes: {
+          value: { messages: { timestamp: string }[] }
+        }[]
+      }[]
+    }
+    const timestamp = Number(
+      payload.entry[0].changes[0].value.messages[0].timestamp,
+    )
+    expect(timestamp).toBeGreaterThanOrEqual(before)
+    expect(timestamp).toBeLessThanOrEqual(Math.floor(Date.now() / 1000))
+  })
 })
 
 describe('webhook normalization', () => {

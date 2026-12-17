@@ -9,6 +9,7 @@ import { MockWhatsAppProvider } from '@/lib/whatsapp/providers/mock-provider'
 import { processWebhook } from '@/app/api/whatsapp/webhook/route'
 import { supabaseAdmin } from '@/lib/whatsapp/admin-client'
 import { encrypt } from '@/lib/whatsapp/encryption'
+import type { WebhookSigner } from '@/lib/whatsapp/webhook-signature'
 import { requireCapability, toErrorResponse } from '@/lib/auth/account'
 
 /**
@@ -38,11 +39,16 @@ export async function POST(request: Request) {
   try {
     const { accountId, userId } = await requireCapability('conversation.read')
 
-    const body = await request.json().catch(() => null)
-    if (body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+    let body: unknown
+    try {
+      body = await request.json()
+    } catch {
       return NextResponse.json({ error: 'Invalid payload' }, { status: 400 })
     }
-    const input = (body ?? {}) as Record<string, unknown>
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json({ error: 'Invalid payload' }, { status: 400 })
+    }
+    const input = body as Record<string, unknown>
 
     // Never let the body pick a different account.
     if (
@@ -141,10 +147,13 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Invalid payload' }, { status: 400 })
     }
 
-    // The mock provider never signs; a signer with no other apps makes
-    // isSignedByAccountApp return true without contacting Meta.
-    const signer = { secret: '', hasOtherApps: false }
-    await processWebhook(payload as never, signer as never)
+    // processWebhook expects the Meta app signer shape. In mock mode the
+    // account has only the mock app, so `hasOtherApps: false` makes
+    // isSignedByAccountApp accept it without calling Meta; the secret is
+    // not read on that path.
+    const signer: WebhookSigner = { secret: '', hasOtherApps: false }
+    type WebhookPayload = Parameters<typeof processWebhook>[0]
+    await processWebhook(payload as WebhookPayload, signer)
 
     return NextResponse.json({ ok: true, from, text, wamid })
   } catch (error) {

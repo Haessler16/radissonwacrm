@@ -85,7 +85,7 @@ export function ContactSidebar({
 
   if (!contact || !conversation) {
     return (
-      <div className="flex h-full w-full items-center justify-center bg-card p-6 lg:w-72 lg:border-l lg:border-border">
+      <div className="flex h-full w-full items-center justify-center bg-card p-6">
         <p className="text-center text-sm text-muted-foreground">
           {t("noConversation")}
         </p>
@@ -106,7 +106,7 @@ export function ContactSidebar({
       : "—";
 
   return (
-    <div className="flex h-full w-full flex-col bg-card lg:w-72 lg:border-l lg:border-border">
+    <div className="flex h-full w-full flex-col bg-card">
       <div className="flex h-14 shrink-0 items-center gap-2 border-b border-border px-4">
         <StickyNote className="h-4 w-4 text-primary" />
         <h2 className="text-sm font-semibold text-foreground">

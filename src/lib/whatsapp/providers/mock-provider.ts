@@ -154,7 +154,9 @@ export class MockWhatsAppProvider implements WhatsAppProvider {
                   {
                     from: input.from,
                     id: input.wamid ?? 'wamid.mock.inbound',
-                    timestamp: String(input.timestamp ?? 0),
+                    timestamp: String(
+                      input.timestamp ?? Math.floor(Date.now() / 1000),
+                    ),
                     type: 'text',
                     text: { body: input.text },
                   },
