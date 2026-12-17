@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
     updates: [] as { payload: Record<string, unknown>; isNull: string[] }[],
     rpcCalls: [] as { name: string; args: unknown }[],
     latestInbound: [] as { message_id: string }[],
+    knowledgeUses: [] as Record<string, unknown>[],
   },
 }))
 
@@ -55,6 +56,14 @@ vi.mock('./admin-client', () => ({
             Promise.resolve({ data: h.state.latestInbound, error: null }),
         }
         return chain
+      }
+      if (table === 'ai_knowledge_uses') {
+        return {
+          insert: (rows: Record<string, unknown>[]) => {
+            h.state.knowledgeUses.push(...rows)
+            return Promise.resolve({ error: null })
+          },
+        }
       }
       // conversations
       return {
@@ -124,9 +133,19 @@ beforeEach(() => {
   h.state.updates = []
   h.state.rpcCalls = []
   h.state.latestInbound = [{ message_id: 'wamid.inbound-1' }]
+  h.state.knowledgeUses = []
   h.loadAiConfig.mockResolvedValue(aiConfig())
   h.buildConversationContext.mockResolvedValue([{ role: 'user', content: 'hi' }])
-  h.retrieveKnowledge.mockResolvedValue([])
+  h.retrieveKnowledge.mockResolvedValue([
+    {
+      chunkId: 'chunk-1',
+      documentId: 'doc-1',
+      content: 'Returns accepted within 30 days.',
+      title: 'Returns',
+      version: 1,
+      score: 0.9,
+    },
+  ])
   h.generateReply.mockResolvedValue({ text: 'Hello!', handoff: false })
   h.engineSendText.mockResolvedValue({ whatsapp_message_id: 'm1' })
   h.loadAccountMetaCredentials.mockResolvedValue({
@@ -150,12 +169,41 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     )
   })
 
-  it('grounds the reply in retrieved knowledge', async () => {
-    h.retrieveKnowledge.mockResolvedValue(['Returns accepted within 30 days.'])
+  it('grounds the reply in retrieved knowledge and records the source', async () => {
     await dispatchInboundToAiReply(ARGS)
     expect(h.retrieveKnowledge).toHaveBeenCalled()
     const systemPrompt = h.generateReply.mock.calls[0][0].systemPrompt as string
     expect(systemPrompt).toContain('Returns accepted within 30 days.')
+    expect(systemPrompt).toContain('<knowledge_base>')
+    expect(h.state.knowledgeUses).toEqual([
+      expect.objectContaining({
+        document_id: 'doc-1',
+        chunk_id: 'chunk-1',
+        document_version: 1,
+        audience: 'guest',
+        handoff: false,
+        message_id: 'wamid.inbound-1',
+      }),
+    ])
+  })
+
+  it('does not invent when there is no evidence: sends pt-BR holding reply and hands off', async () => {
+    h.retrieveKnowledge.mockResolvedValue([])
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.generateReply).not.toHaveBeenCalled()
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringContaining('confirmará os detalhes'),
+      }),
+    )
+    expect(h.state.updatePayload).toMatchObject({ ai_autoreply_disabled: true })
+    expect(h.state.knowledgeUses).toEqual([
+      expect.objectContaining({
+        document_id: null,
+        handoff: true,
+        conversation_id: 'conv-1',
+      }),
+    ])
   })
 
   it('stands down when an active message-level automation exists', async () => {

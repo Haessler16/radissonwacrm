@@ -2,6 +2,11 @@ import { supabaseAdmin } from './admin-client'
 import { loadAiConfig } from './config'
 import { buildConversationContext } from './context'
 import { retrieveKnowledge } from './knowledge'
+import {
+  NO_EVIDENCE_REPLY,
+  detectKnowledgeLanguage,
+  recordKnowledgeUses,
+} from './knowledge-query'
 import { generateReply } from './generate'
 import { buildSystemPrompt } from './defaults'
 import { buildHandoffSummary } from './handoff'
@@ -122,18 +127,91 @@ export async function dispatchInboundToAiReply(
       await showTypingIndicator(db, accountId, inboundMessageId)
     }
 
-    // Ground the reply in the account's knowledge base (best-effort).
-    const knowledge = await retrieveKnowledge(
+    // Ground the reply in approved, in-force, guest-compatible knowledge
+    // (best-effort). The SQL RPC filters before content reaches the prompt.
+    const lastUserText = latestUserMessage(messages)
+    const language = detectKnowledgeLanguage(lastUserText)
+    const hits = await retrieveKnowledge(
       db,
       accountId,
       config,
-      latestUserMessage(messages),
+      lastUserText,
+      5,
+      { audience: 'guest', language },
     )
+
+    const pauseAndRoute = async (): Promise<void> => {
+      // (a) pause the bot here (sticky until re-enabled), (b) route the
+      // conversation to the configured handoff agent — null leaves it in
+      // the shared queue — and (c) leave a short internal note so whoever
+      // picks it up has context.
+      const summary = buildHandoffSummary({
+        messages,
+        replyCount: conv.ai_reply_count ?? 0,
+      })
+      await db
+        .from('conversations')
+        .update({ ai_autoreply_disabled: true, ai_handoff_summary: summary })
+        .eq('id', conversationId)
+      if (config.handoffAgentId) {
+        await db
+          .from('conversations')
+          .update({ assigned_agent_id: config.handoffAgentId })
+          .eq('id', conversationId)
+          .is('assigned_agent_id', null)
+      }
+    }
+
+    const claimSlot = async (): Promise<boolean> => {
+      const { data: claimed, error: claimErr } = await db.rpc(
+        'claim_ai_reply_slot',
+        {
+          conversation_id: conversationId,
+          max_replies: config.autoReplyMaxPerConversation,
+        },
+      )
+      if (claimErr) {
+        console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
+        return false
+      }
+      return claimed === true
+    }
+
+    // No approved evidence: do not call the model and do not invent. Send a
+    // brief pt-BR holding reply and hand off to the Inbox.
+    if (hits.length === 0) {
+      await recordKnowledgeUses(db, {
+        accountId,
+        conversationId,
+        messageId: inboundMessageId ?? null,
+        hits: [],
+        audience: 'guest',
+        language,
+        handoff: true,
+      })
+      await pauseAndRoute()
+      if (
+        inboundMessageId &&
+        (await hasNewerInbound(db, conversationId, inboundMessageId))
+      ) {
+        return
+      }
+      if (!(await claimSlot())) return
+      await engineSendText({
+        accountId,
+        userId: configOwnerUserId,
+        conversationId,
+        contactId,
+        text: NO_EVIDENCE_REPLY,
+        aiGenerated: true,
+      })
+      return
+    }
 
     const systemPrompt = buildSystemPrompt({
       userPrompt: config.systemPrompt,
       mode: 'auto_reply',
-      knowledge,
+      knowledge: hits.map((hit) => hit.content),
     })
 
     const { text, handoff, usage } = await generateReply({
@@ -157,30 +235,16 @@ export async function dispatchInboundToAiReply(
     })
 
     if (handoff || !text) {
-      // The model can't (or shouldn't) answer — stop auto-replying on
-      // this thread and hand it to a human. We (a) pause the bot here
-      // (sticky until re-enabled), (b) route the conversation to the
-      // configured handoff agent — null leaves it in the shared queue —
-      // and (c) leave a short internal note so whoever picks it up has
-      // context. Assigning fires the `on_conversation_assigned` trigger,
-      // which notifies the agent.
-      const summary = buildHandoffSummary({
-        messages,
-        replyCount: conv.ai_reply_count ?? 0,
+      await recordKnowledgeUses(db, {
+        accountId,
+        conversationId,
+        messageId: inboundMessageId ?? null,
+        hits,
+        audience: 'guest',
+        language,
+        handoff: true,
       })
-      await db
-        .from('conversations')
-        .update({ ai_autoreply_disabled: true, ai_handoff_summary: summary })
-        .eq('id', conversationId)
-      // Only set the assignee when a target is configured AND the thread
-      // isn't already owned — never stomp an existing human assignment.
-      if (config.handoffAgentId) {
-        await db
-          .from('conversations')
-          .update({ assigned_agent_id: config.handoffAgentId })
-          .eq('id', conversationId)
-          .is('assigned_agent_id', null)
-      }
+      await pauseAndRoute()
       return
     }
 
@@ -196,22 +260,7 @@ export async function dispatchInboundToAiReply(
     // another inbound just took the last slot, `claimed` is false and we
     // skip the send. (We consume a slot slightly before the send lands —
     // fail-safe: under-reply rather than over-reply.)
-    const { data: claimed, error: claimErr } = await db.rpc(
-      'claim_ai_reply_slot',
-      {
-        conversation_id: conversationId,
-        max_replies: config.autoReplyMaxPerConversation,
-      },
-    )
-    if (claimErr) {
-      // A real error here (vs. losing the cap race) is almost always a
-      // deploy issue — e.g. `claim_ai_reply_slot` not EXECUTE-able by the
-      // service role, or the migration not applied. Log it loudly: a
-      // silent return makes "auto-reply never fires" undiagnosable.
-      console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
-      return
-    }
-    if (claimed !== true) return
+    if (!(await claimSlot())) return
 
     await engineSendText({
       accountId,
@@ -220,6 +269,16 @@ export async function dispatchInboundToAiReply(
       contactId,
       text,
       aiGenerated: true,
+    })
+
+    await recordKnowledgeUses(db, {
+      accountId,
+      conversationId,
+      messageId: inboundMessageId ?? null,
+      hits,
+      audience: 'guest',
+      language,
+      handoff: false,
     })
   } catch (err) {
     console.error('[ai auto-reply] dispatch failed:', err)

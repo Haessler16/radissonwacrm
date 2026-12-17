@@ -16,14 +16,16 @@ vi.mock('next/server', () => ({
 }))
 
 vi.mock('@/lib/auth/account', () => ({
-  requireRole: async () => ({
+  requireCapability: async () => ({
     accountId: 'acc-1',
     userId: 'user-1',
     role: 'admin',
     supabase: {
       from: () => ({
         select: () => ({
-          eq: async () => ({ data: h.docs, error: null }),
+          eq: () => ({
+            eq: async () => ({ data: h.docs, error: null }),
+          }),
         }),
       }),
     },
@@ -37,7 +39,10 @@ vi.mock('@/lib/auth/account', () => ({
 // `loadEmbeddingsKey` is mocked below, so the service-role client it now
 // receives (migration 071 / SEC-04) is never used for a query.
 vi.mock('@/lib/ai/admin-client', () => ({
-  supabaseAdmin: () => ({ from: () => ({}) }),
+  supabaseAdmin: () => ({
+    from: () => ({}),
+    rpc: async () => ({ data: 0, error: null }),
+  }),
 }))
 
 vi.mock('@/lib/ai/config', () => ({

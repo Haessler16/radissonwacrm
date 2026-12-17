@@ -52,7 +52,10 @@ export type HotelPermission =
   | 'knowledge.read'
   | 'knowledge.read_internal'
   | 'knowledge.create'
+  | 'knowledge.update'
+  | 'knowledge.submit'
   | 'knowledge.approve'
+  | 'knowledge.archive'
   | 'documents.read'
   | 'documents.upload'
   | 'documents.delete'
@@ -94,11 +97,20 @@ export type ConversationStatus = 'open' | 'pending' | 'closed'
 /** Explicit operational priority. Never inferred from guest wording. */
 export type ConversationPriority = 'normal' | 'high' | 'urgent'
 
-/** Knowledge lifecycle (Ficha 02 §10). */
-export type KnowledgeStatus = 'draft' | 'pending' | 'approved' | 'expired'
+/** Knowledge lifecycle (Ficha 02 §10 + Ficha 04B). */
+export type KnowledgeStatus =
+  | 'draft'
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'archived'
 
 /** Who a knowledge document may be shown to. */
-export type KnowledgeAudience = 'guest' | 'staff'
+export type KnowledgeAudience = 'guest' | 'staff' | 'both'
+
+/** Who is consuming the content during retrieval. */
+export type KnowledgeConsumer = 'guest' | 'staff'
 
 /** Document lifecycle (Ficha 02 §11). */
 export type HotelDocumentStatus =
@@ -137,8 +149,15 @@ export type HotelAuditAction =
   | 'document.uploaded'
   | 'document.deleted'
   | 'document.approved'
+  | 'knowledge.created'
+  | 'knowledge.updated'
+  | 'knowledge.submitted'
+  | 'knowledge.version_created'
   | 'knowledge.approved'
   | 'knowledge.rejected'
+  | 'knowledge.archived'
+  | 'knowledge.expired'
+  | 'knowledge.imported'
   | 'permissions.changed'
   | 'member.department_changed'
 

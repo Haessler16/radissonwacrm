@@ -1,12 +1,32 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { AiConfig } from './types'
+import type { KnowledgeConsumer } from '@/lib/hotel/types'
 import { chunkText } from './chunk'
 import { embedTexts, toVectorLiteral } from './embeddings'
+import type {
+  KnowledgeHit,
+  RetrieveKnowledgeOptions,
+} from './knowledge-query'
+
+export {
+  NO_EVIDENCE_REPLY,
+  detectKnowledgeLanguage,
+  recordKnowledgeUses,
+} from './knowledge-query'
+export type {
+  KnowledgeHit,
+  RetrieveKnowledgeOptions,
+  RecordKnowledgeUseArgs,
+} from './knowledge-query'
 
 // ============================================================
 // Knowledge base: ingest (chunk + optionally embed) and hybrid
 // retrieve (semantic when an embeddings key is present, topped up with
 // lexical full-text search).
+//
+// Safety lives in the SQL RPCs (migration 077): account, status =
+// approved, validity, audience (guest/both vs staff/both), language and
+// department are filtered BEFORE content reaches the prompt.
 // ============================================================
 
 export interface IngestResult {
@@ -18,13 +38,17 @@ const CHUNK_DELETE_BATCH = 100
 
 interface MatchRow {
   id: string
+  document_id?: string | null
   content: string
+  title?: string | null
+  version?: number | null
+  score?: number | null
 }
 
 /**
  * (Re)build the chunks for one document. Re-chunks the content and —
  * when the account has an embeddings key — embeds each chunk. Runs under
- * whatever client the caller passes (service-role for ingest routes).
+ * whatever client the caller passes (service-role for the approval path).
  */
 export async function ingestDocument(
   db: SupabaseClient,
@@ -79,13 +103,12 @@ export async function ingestDocument(
 }
 
 /**
- * Retrieve up to `k` knowledge excerpts relevant to `queryText`.
+ * Retrieve up to `k` approved, in-force, audience/language compatible
+ * knowledge excerpts relevant to `queryText`.
  *
- * Semantic-primary when an embeddings key is configured (embed the
- * query → cosine-nearest chunks), then topped up with lexical full-text
- * matches to fill `k`. Lexical-only when there's no key. Best-effort:
- * any failure (no KB, embedding error, RPC error) degrades to fewer or
- * zero results and never throws into the draft / auto-reply path.
+ * Best-effort: any failure (no KB, embedding error, RPC error) degrades
+ * to fewer or zero results and never throws into the draft / auto-reply
+ * path.
  */
 export async function retrieveKnowledge(
   db: SupabaseClient,
@@ -93,14 +116,19 @@ export async function retrieveKnowledge(
   config: Pick<AiConfig, 'embeddingsApiKey'>,
   queryText: string,
   k = 5,
-): Promise<string[]> {
+  options: RetrieveKnowledgeOptions = {},
+): Promise<KnowledgeHit[]> {
   const query = queryText.trim()
   if (!query || k <= 0) return []
 
+  const audience: KnowledgeConsumer = options.audience === 'staff' ? 'staff' : 'guest'
+  const language = options.language?.trim() || null
+  // Guests never scope by department: the hotel answers for every area.
+  const department =
+    audience === 'staff' ? options.department?.trim() || null : null
+
   // Skip everything when the account has no knowledge base — otherwise
-  // every draft / auto-reply would pay for a query embedding + two RPCs
-  // just to get []. One cheap indexed COUNT (head, no rows) instead of a
-  // paid embeddings call on the hot path.
+  // every draft / auto-reply would pay for a query embedding + two RPCs.
   try {
     const { count, error } = await db
       .from('ai_knowledge_chunks')
@@ -111,7 +139,24 @@ export async function retrieveKnowledge(
     return []
   }
 
-  const picked = new Map<string, string>() // id → content, preserves order
+  const picked = new Map<string, KnowledgeHit>()
+
+  const toHit = (row: MatchRow): KnowledgeHit => ({
+    chunkId: row.id,
+    documentId: row.document_id ?? null,
+    content: row.content,
+    title: row.title ?? null,
+    version: typeof row.version === 'number' ? row.version : null,
+    score: typeof row.score === 'number' ? row.score : null,
+  })
+
+  const rpcArgs = {
+    p_account_id: accountId,
+    p_match_count: k,
+    p_audience: audience,
+    p_language: language,
+    p_department: department,
+  }
 
   // Semantic path.
   if (config.embeddingsApiKey) {
@@ -119,12 +164,11 @@ export async function retrieveKnowledge(
       const [queryEmbedding] = await embedTexts(config.embeddingsApiKey, [query])
       if (queryEmbedding) {
         const { data, error } = await db.rpc('match_ai_knowledge_semantic', {
-          p_account_id: accountId,
+          ...rpcArgs,
           p_query_embedding: toVectorLiteral(queryEmbedding),
-          p_match_count: k,
         })
         if (!error && Array.isArray(data)) {
-          for (const row of data as MatchRow[]) picked.set(row.id, row.content)
+          for (const row of data as MatchRow[]) picked.set(row.id, toHit(row))
         }
       }
     } catch (err) {
@@ -136,14 +180,13 @@ export async function retrieveKnowledge(
   if (picked.size < k) {
     try {
       const { data, error } = await db.rpc('match_ai_knowledge_fts', {
-        p_account_id: accountId,
+        ...rpcArgs,
         p_query: query,
-        p_match_count: k,
       })
       if (!error && Array.isArray(data)) {
         for (const row of data as MatchRow[]) {
           if (picked.size >= k) break
-          if (!picked.has(row.id)) picked.set(row.id, row.content)
+          if (!picked.has(row.id)) picked.set(row.id, toHit(row))
         }
       }
     } catch (err) {
@@ -153,3 +196,4 @@ export async function retrieveKnowledge(
 
   return Array.from(picked.values()).slice(0, k)
 }
+

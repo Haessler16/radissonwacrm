@@ -149,6 +149,7 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
     receptionA: '',
     eventsA: '',
     viewerA: '',
+    supervisorA: '',
     ownerB: '',
   }
   const tokens: Record<keyof typeof ids, string> = {
@@ -156,6 +157,7 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
     receptionA: '',
     eventsA: '',
     viewerA: '',
+    supervisorA: '',
     ownerB: '',
   }
   let accountA = ''
@@ -176,6 +178,7 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
       receptionA: await createUser('reception-a'),
       eventsA: await createUser('events-a'),
       viewerA: await createUser('viewer-a'),
+      supervisorA: await createUser('supervisor-a'),
       ownerB: await createUser('owner-b'),
     }
     for (const key of Object.keys(users) as Array<keyof typeof ids>) {
@@ -192,6 +195,7 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
       [ids.receptionA, 'agent', 'receptionist', ['reception']],
       [ids.eventsA, 'agent', 'events', ['events']],
       [ids.viewerA, 'viewer', 'viewer', ['reception']],
+      [ids.supervisorA, 'agent', 'supervisor', ['reception']],
     ]
     const personalAccounts: string[] = []
     for (const [userId, legacy, hotel, departments] of members) {
@@ -289,6 +293,33 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
       })),
     })
 
+    // RAG provenance rows for both accounts, so RLS on ai_knowledge_uses
+    // and cross-account isolation are exercisable with real sessions.
+    await api('/rest/v1/ai_knowledge_uses', {
+      token: SERVICE,
+      method: 'POST',
+      body: [
+        {
+          account_id: accountA,
+          conversation_id: convReceptionA,
+          document_id: docIds[0],
+          document_version: 1,
+          audience: 'guest',
+          language: 'pt-BR',
+          handoff: false,
+        },
+        {
+          account_id: accountB,
+          conversation_id: convB,
+          document_id: null,
+          document_version: null,
+          audience: 'guest',
+          language: 'pt-BR',
+          handoff: false,
+        },
+      ],
+    })
+
     docReceptionA = crypto.randomUUID()
     docEventsA = crypto.randomUUID()
     docB = crypto.randomUUID()
@@ -378,6 +409,7 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
       'whatsapp_config',
       'messages',
       'conversation_notes',
+      'ai_knowledge_uses',
     ]
 
     it.each(scopedTables)('reads 0 rows of %s that belong to account B', async (table) => {
@@ -728,6 +760,268 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
         { token: tokens.ownerB },
       )
       expect(rows(otherAccount)).toHaveLength(0)
+    })
+  })
+
+  describe('knowledge lifecycle: self-approval and versioning', () => {
+    it('a supervisor cannot approve or reject its own content', async () => {
+      const created = await api('/rest/v1/rpc/knowledge_create_document', {
+        token: tokens.supervisorA,
+        method: 'POST',
+        body: {
+          p_title: 'RLS supervisor own',
+          p_question: null,
+          p_content: 'conteudo proprio do supervisor',
+          p_category: 'other',
+          p_department: 'reception',
+          p_audience: 'guest',
+          p_language: 'pt-BR',
+          p_source: '',
+          p_internal_notes: null,
+          p_valid_from: null,
+          p_valid_to: null,
+          p_next_review_at: null,
+        },
+      })
+      expect(created.status).toBeLessThan(400)
+      const id = created.data as string
+
+      const submitted = await api('/rest/v1/rpc/knowledge_submit_document', {
+        token: tokens.supervisorA,
+        method: 'POST',
+        body: { p_id: id },
+      })
+      expect(submitted.status).toBeLessThan(400)
+
+      const review = await api('/rest/v1/rpc/knowledge_review_document', {
+        token: tokens.supervisorA,
+        method: 'POST',
+        body: { p_id: id, p_decision: 'approve', p_reason: null },
+      })
+      expect(review.status).toBeGreaterThanOrEqual(400)
+
+      const row = await api(
+        `/rest/v1/ai_knowledge_documents?select=status&id=eq.${id}`,
+        { token: SERVICE },
+      )
+      expect(rows(row)[0]?.status).toBe('pending')
+    })
+
+    it('editing an approved document creates a new draft and keeps the approved version', async () => {
+      const created = await api('/rest/v1/rpc/knowledge_create_document', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_title: 'RLS approved v1',
+          p_question: null,
+          p_content: 'conteudo aprovado v1',
+          p_category: 'other',
+          p_department: 'reception',
+          p_audience: 'guest',
+          p_language: 'pt-BR',
+          p_source: '',
+          p_internal_notes: null,
+          p_valid_from: null,
+          p_valid_to: null,
+          p_next_review_at: null,
+        },
+      })
+      expect(created.status).toBeLessThan(400)
+      const originalId = created.data as string
+
+      const submitted = await api('/rest/v1/rpc/knowledge_submit_document', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_id: originalId },
+      })
+      expect(submitted.status).toBeLessThan(400)
+
+      const approved = await api('/rest/v1/rpc/knowledge_review_document', {
+        token: tokens.supervisorA,
+        method: 'POST',
+        body: { p_id: originalId, p_decision: 'approve', p_reason: null },
+      })
+      expect(approved.status).toBeLessThan(400)
+
+      const edited = await api('/rest/v1/rpc/knowledge_update_document', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_id: originalId,
+          p_title: 'RLS approved v2',
+          p_question: null,
+          p_content: 'conteudo editado v2',
+          p_category: 'other',
+          p_department: 'reception',
+          p_audience: 'guest',
+          p_language: 'pt-BR',
+          p_source: '',
+          p_internal_notes: null,
+          p_valid_from: null,
+          p_valid_to: null,
+          p_next_review_at: null,
+        },
+      })
+      expect(edited.status).toBeLessThan(400)
+      const newId = edited.data as string
+      expect(newId).not.toBe(originalId)
+
+      const original = await api(
+        `/rest/v1/ai_knowledge_documents?select=status,content,version&id=eq.${originalId}`,
+        { token: SERVICE },
+      )
+      expect(rows(original)[0]?.status).toBe('approved')
+      expect(rows(original)[0]?.content).toBe('conteudo aprovado v1')
+
+      const draft = await api(
+        `/rest/v1/ai_knowledge_documents?select=status,content&id=eq.${newId}`,
+        { token: SERVICE },
+      )
+      expect(rows(draft)[0]?.status).toBe('draft')
+      expect(rows(draft)[0]?.content).toBe('conteudo editado v2')
+    })
+
+    it('knowledge_create_document derives account and author from the session', async () => {
+      const created = await api('/rest/v1/rpc/knowledge_create_document', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_title: 'RLS identity',
+          p_question: null,
+          p_content: 'conteudo de identidade',
+          p_category: 'other',
+          p_department: 'reception',
+          p_audience: 'guest',
+          p_language: 'pt-BR',
+          p_source: '',
+          p_internal_notes: null,
+          p_valid_from: null,
+          p_valid_to: null,
+          p_next_review_at: null,
+        },
+      })
+      expect(created.status).toBeLessThan(400)
+      const id = created.data as string
+
+      const row = await api(
+        `/rest/v1/ai_knowledge_documents?select=account_id,created_by,status&id=eq.${id}`,
+        { token: SERVICE },
+      )
+      expect(rows(row)[0]?.account_id).toBe(accountA)
+      expect(rows(row)[0]?.created_by).toBe(ids.ownerA)
+      expect(rows(row)[0]?.status).toBe('draft')
+    })
+
+    it('direct writes cannot spoof or overwrite knowledge rows', async () => {
+      const created = await api('/rest/v1/rpc/knowledge_create_document', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_title: 'RLS approved direct',
+          p_question: null,
+          p_content: 'conteudo aprovado direto',
+          p_category: 'other',
+          p_department: 'reception',
+          p_audience: 'guest',
+          p_language: 'pt-BR',
+          p_source: '',
+          p_internal_notes: null,
+          p_valid_from: null,
+          p_valid_to: null,
+          p_next_review_at: null,
+        },
+      })
+      expect(created.status).toBeLessThan(400)
+      const id = created.data as string
+
+      const submitted = await api('/rest/v1/rpc/knowledge_submit_document', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_id: id },
+      })
+      expect(submitted.status).toBeLessThan(400)
+      const approved = await api('/rest/v1/rpc/knowledge_review_document', {
+        token: tokens.supervisorA,
+        method: 'POST',
+        body: { p_id: id, p_decision: 'approve', p_reason: null },
+      })
+      expect(approved.status).toBeLessThan(400)
+
+      const spoofedInsert = await api('/rest/v1/ai_knowledge_documents', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          account_id: accountB,
+          created_by: ids.ownerB,
+          title: 'spoofed',
+          content: 'conteudo forjado',
+          category: 'other',
+          department: 'reception',
+          audience: 'guest',
+          language: 'pt-BR',
+          status: 'approved',
+        },
+      })
+      expect(spoofedInsert.status).toBeGreaterThanOrEqual(400)
+
+      const directUpdate = await api(`/rest/v1/ai_knowledge_documents?id=eq.${id}`, {
+        token: tokens.ownerA,
+        method: 'PATCH',
+        body: { status: 'draft', content: 'sobrescrito' },
+      })
+      // PostgREST may report success with zero affected rows; the row must
+      // remain approved and unchanged either way.
+      const after = await api(
+        `/rest/v1/ai_knowledge_documents?select=status,content&id=eq.${id}`,
+        { token: SERVICE },
+      )
+      expect(rows(after)[0]?.status).toBe('approved')
+      expect(rows(after)[0]?.content).toBe('conteudo aprovado direto')
+    })
+  })
+
+  describe('ai_knowledge_uses access', () => {
+    it('supervision reads provenance from its own account only', async () => {
+      const res = await api('/rest/v1/ai_knowledge_uses?select=id,account_id', {
+        token: tokens.ownerA,
+      })
+      expect(res.status).toBe(200)
+      expect(rows(res).length).toBeGreaterThanOrEqual(1)
+      expect(rows(res).every((row) => row.account_id === accountA)).toBe(true)
+    })
+
+    it('supervisor reads provenance from its own account only', async () => {
+      const res = await api('/rest/v1/ai_knowledge_uses?select=id,account_id', {
+        token: tokens.supervisorA,
+      })
+      expect(res.status).toBe(200)
+      expect(rows(res).every((row) => row.account_id === accountA)).toBe(true)
+    })
+
+    it('viewer cannot read provenance', async () => {
+      const res = await api('/rest/v1/ai_knowledge_uses?select=id', {
+        token: tokens.viewerA,
+      })
+      expect(res.status).toBe(200)
+      expect(rows(res)).toHaveLength(0)
+    })
+
+    it('account B cannot read account A provenance', async () => {
+      const res = await api(
+        `/rest/v1/ai_knowledge_uses?select=id&account_id=eq.${accountA}`,
+        { token: tokens.ownerB },
+      )
+      expect(res.status).toBe(200)
+      expect(rows(res)).toHaveLength(0)
+    })
+
+    it('authenticated users cannot insert provenance directly', async () => {
+      const res = await api('/rest/v1/ai_knowledge_uses', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { account_id: accountA, handoff: false },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
     })
   })
 

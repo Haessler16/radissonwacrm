@@ -22,7 +22,7 @@
 -- Never point it at a database that holds real data.
 --
 -- What it asserts
---   1. Each of the five roles has the 20 capabilities.
+--   1. Each of the five roles has the 23 capabilities.
 --   2. Account isolation: A cannot read B in any table, and the
 --      capability/RAG RPCs refuse a foreign account id.
 --   3. The three capacities by scope: conversation.read,
@@ -53,7 +53,8 @@ INSERT INTO auth.users (id, email) VALUES
   ('b0000000-0000-4000-8000-000000000002', 'owner-b@hotel.test'),
   ('a0000000-0000-4000-8000-000000000003', 'reception-a@hotel.test'),
   ('a0000000-0000-4000-8000-000000000004', 'events-a@hotel.test'),
-  ('a0000000-0000-4000-8000-000000000005', 'viewer-a@hotel.test');
+  (  'a0000000-0000-4000-8000-000000000005', 'viewer-a@hotel.test'),
+  ('a0000000-0000-4000-8000-000000000006', 'supervisor-a@hotel.test');
 
 DO $$
 DECLARE
@@ -87,11 +88,19 @@ BEGIN
       departments = ARRAY['reception']::TEXT[]
   WHERE user_id = 'a0000000-0000-4000-8000-000000000005';
 
+  UPDATE profiles
+  SET account_id = v_a,
+      account_role = 'admin',
+      hotel_role = 'supervisor',
+      departments = ARRAY['reception']::TEXT[]
+  WHERE user_id = 'a0000000-0000-4000-8000-000000000006';
+
   DELETE FROM accounts
   WHERE owner_user_id IN (
     'a0000000-0000-4000-8000-000000000003',
     'a0000000-0000-4000-8000-000000000004',
-    'a0000000-0000-4000-8000-000000000005'
+    'a0000000-0000-4000-8000-000000000005',
+    'a0000000-0000-4000-8000-000000000006'
   );
 
   PERFORM set_config('ci.account_a', v_a::text, true);
@@ -127,10 +136,18 @@ BEGIN
     ('f1000000-0000-4000-8000-000000000003', v_a, 'a0000000-0000-4000-8000-000000000001',
      'Breakfast internal', 'breakfast internal note', 'approved', 'staff');
 
+  INSERT INTO ai_knowledge_documents (id, account_id, created_by, title, content, status, audience, language, department, category) VALUES
+    ('f1000000-0000-4000-8000-000000000004', v_a, 'a0000000-0000-4000-8000-000000000001',
+     'Eventos ambos', 'evento salao principal', 'approved', 'both', 'pt-BR', 'events', 'events'),
+    ('f1000000-0000-4000-8000-000000000005', v_a, 'a0000000-0000-4000-8000-000000000001',
+     'Desayuno es', 'desayuno espanol', 'approved', 'guest', 'es', 'reception', 'breakfast');
+
   INSERT INTO ai_knowledge_chunks (document_id, account_id, chunk_index, content) VALUES
     ('f1000000-0000-4000-8000-000000000001', v_a, 0, 'breakfast is served from 6 to 10'),
     ('f1000000-0000-4000-8000-000000000002', v_a, 0, 'breakfast draft never shown'),
-    ('f1000000-0000-4000-8000-000000000003', v_a, 0, 'breakfast internal note');
+    ('f1000000-0000-4000-8000-000000000003', v_a, 0, 'breakfast internal note'),
+    ('f1000000-0000-4000-8000-000000000004', v_a, 0, 'evento salao principal'),
+    ('f1000000-0000-4000-8000-000000000005', v_a, 0, 'desayuno espanol');
 
   -- Hotel documents: one per department, plus a guest personal file in
   -- events that only account-wide supervision may read.
@@ -171,7 +188,7 @@ DECLARE
 BEGIN
   FOREACH v_role IN ARRAY ARRAY['admin', 'supervisor', 'events', 'receptionist', 'viewer'] LOOP
     SELECT count(*) INTO v_count FROM role_capabilities WHERE role = v_role;
-    PERFORM pg_temp.expect_ok(v_count = 20, format('%s has 20 capabilities (got %s)', v_role, v_count));
+    PERFORM pg_temp.expect_ok(v_count = 23, format('%s has 23 capabilities (got %s)', v_role, v_count));
   END LOOP;
 END $$;
 
@@ -691,6 +708,208 @@ BEGIN
 
   SELECT count(*) INTO v_count FROM conversation_notes WHERE conversation_id = 'd0000000-0000-4000-8000-0000000000a2';
   PERFORM pg_temp.expect_ok(v_count = 0, format('events no longer reads notes of the transferred thread (got %s)', v_count));
+END $$;
+
+-- ============================================================
+-- 8. Knowledge lifecycle, versioning and safe RAG (migration 077)
+-- ============================================================
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"a0000000-0000-4000-8000-000000000001","role":"authenticated"}',
+  true
+);
+
+DO $$
+DECLARE
+  v_a UUID := current_setting('ci.account_a')::UUID;
+  v_id UUID;
+  v_new UUID;
+  v_count INTEGER;
+  v_status TEXT;
+  v_reason TEXT;
+  v_version INTEGER;
+  v_root UUID;
+BEGIN
+  -- Direct writes are revoked: an author cannot self-approve via PostgREST.
+  BEGIN
+    INSERT INTO ai_knowledge_documents (account_id, created_by, title, content, status, audience)
+    VALUES (v_a, auth.uid(), 'Bypass', 'bypass', 'approved', 'guest');
+    RAISE EXCEPTION 'FAILED: direct document insert was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: direct knowledge INSERT denied for authenticated';
+  END;
+
+  BEGIN
+    UPDATE ai_knowledge_documents SET status = 'approved'
+    WHERE id = 'f1000000-0000-4000-8000-000000000002';
+    RAISE EXCEPTION 'FAILED: direct document update was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: direct knowledge UPDATE denied for authenticated';
+  END;
+
+  -- Create draft via RPC; server owns account, author and status.
+  v_id := knowledge_create_document(
+    'Teste ciclo 077', 'Pergunta 077?', 'Conteudo oficial 077 sobre cafe',
+    'breakfast', 'reception', 'both', 'pt-BR', 'Fonte oficial 077', NULL,
+    NULL, NULL, NULL
+  );
+  SELECT status, version, approved_by, created_by
+  INTO v_status, v_version, v_root, v_root
+  FROM ai_knowledge_documents WHERE id = v_id;
+  PERFORM pg_temp.expect_ok(v_status = 'draft' AND v_version = 1, 'RPC creates draft v1');
+
+  SELECT count(*) INTO v_count FROM ai_knowledge_documents
+  WHERE id = v_id AND created_by = auth.uid() AND approved_by IS NULL AND account_id = v_a;
+  PERFORM pg_temp.expect_ok(v_count = 1, 'server sets actor/account/approver on RPC create');
+
+  PERFORM knowledge_submit_document(v_id);
+  SELECT status INTO v_status FROM ai_knowledge_documents WHERE id = v_id;
+  PERFORM pg_temp.expect_ok(v_status = 'pending', 'submit moves draft to pending');
+
+  -- The author cannot approve their own content.
+  BEGIN
+    PERFORM knowledge_review_document(v_id, 'approve', NULL);
+    RAISE EXCEPTION 'FAILED: author approved own content';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: author cannot approve own content';
+  END;
+
+  -- Supervisor (user 006, account A) can approve.
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"a0000000-0000-4000-8000-000000000006","role":"authenticated"}',
+    true
+  );
+  PERFORM knowledge_review_document(v_id, 'approve', NULL);
+  SELECT status, approved_by INTO v_status, v_root FROM ai_knowledge_documents WHERE id = v_id;
+  PERFORM pg_temp.expect_ok(v_status = 'approved' AND v_root = 'a0000000-0000-4000-8000-000000000006',
+    'supervisor approves and approver is recorded');
+
+  -- Editing an approved document creates a new draft version, leaving the
+  -- approved row intact. Edit as admin (author), approve as supervisor.
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"a0000000-0000-4000-8000-000000000001","role":"authenticated"}',
+    true
+  );
+  SELECT root_id INTO v_root FROM ai_knowledge_documents WHERE id = v_id;
+  v_new := knowledge_update_document(
+    v_id, 'Teste ciclo 077 v2', 'Pergunta 077?', 'Conteudo oficial 077 v2 sobre cafe',
+    'breakfast', 'reception', 'both', 'pt-BR', 'Fonte oficial 077', NULL,
+    NULL, NULL, NULL
+  );
+  PERFORM pg_temp.expect_ok(v_new <> v_id, 'editing approved creates a new row');
+  SELECT status INTO v_status FROM ai_knowledge_documents WHERE id = v_id;
+  PERFORM pg_temp.expect_ok(v_status = 'approved', 'published version stays approved');
+  SELECT status, version, root_id INTO v_status, v_version, v_root
+  FROM ai_knowledge_documents WHERE id = v_new;
+  PERFORM pg_temp.expect_ok(v_status = 'draft' AND v_version = 2, 'new version is draft v2');
+
+  PERFORM knowledge_submit_document(v_new);
+  -- Approving by a different supervisor archives the previous approved row.
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"a0000000-0000-4000-8000-000000000006","role":"authenticated"}',
+    true
+  );
+  PERFORM knowledge_review_document(v_new, 'approve', NULL);
+  SELECT status INTO v_status FROM ai_knowledge_documents WHERE id = v_id;
+  PERFORM pg_temp.expect_ok(v_status = 'archived', 'previous approved version is archived');
+  SELECT status INTO v_status FROM ai_knowledge_documents WHERE id = v_new;
+  PERFORM pg_temp.expect_ok(v_status = 'approved', 'new version is approved');
+
+  -- Replace the fixture's approved breakfast document (which already has a
+  -- chunk) with a new version; the old chunk must stop being retrievable.
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"a0000000-0000-4000-8000-000000000001","role":"authenticated"}',
+    true
+  );
+  v_new := knowledge_update_document(
+    'f1000000-0000-4000-8000-000000000001', 'Cafe v2', NULL,
+    'breakfast v2 official', 'breakfast', 'reception', 'guest', 'pt-BR',
+    'Fonte oficial', NULL, NULL, NULL, NULL
+  );
+  PERFORM knowledge_submit_document(v_new);
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"a0000000-0000-4000-8000-000000000006","role":"authenticated"}',
+    true
+  );
+  PERFORM knowledge_review_document(v_new, 'approve', NULL);
+  SELECT status INTO v_status FROM ai_knowledge_documents
+  WHERE id = 'f1000000-0000-4000-8000-000000000001';
+  PERFORM pg_temp.expect_ok(v_status = 'archived', 'old fixture version is archived');
+  SELECT count(*) INTO v_count
+  FROM match_ai_knowledge_fts(v_a, 'breakfast', 10, 'guest', 'pt-BR', NULL);
+  PERFORM pg_temp.expect_ok(v_count = 0, 'chunks from archived version are not reused');
+
+  -- Rejection requires a reason and stores it.
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"a0000000-0000-4000-8000-000000000001","role":"authenticated"}',
+    true
+  );
+  v_id := knowledge_create_document(
+    'Rejeicao 077', NULL, 'Conteudo para rejeitar', 'other', 'reception',
+    'guest', 'pt-BR', 'Fonte', NULL, NULL, NULL, NULL
+  );
+  PERFORM knowledge_submit_document(v_id);
+  PERFORM set_config(
+    'request.jwt.claims',
+    '{"sub":"a0000000-0000-4000-8000-000000000006","role":"authenticated"}',
+    true
+  );
+  BEGIN
+    PERFORM knowledge_review_document(v_id, 'reject', '   ');
+    RAISE EXCEPTION 'FAILED: reject without reason';
+  EXCEPTION WHEN invalid_parameter_value THEN
+    RAISE NOTICE 'ok: rejection requires a reason';
+  END;
+  PERFORM knowledge_review_document(v_id, 'reject', 'Informacao incompleta');
+  SELECT status, rejection_reason INTO v_status, v_reason FROM ai_knowledge_documents WHERE id = v_id;
+  PERFORM pg_temp.expect_ok(v_status = 'rejected' AND v_reason = 'Informacao incompleta', 'reject stores rejected status and reason');
+
+  -- Archiving removes from retrieval.
+  PERFORM knowledge_archive_document(v_id);
+  SELECT status INTO v_status FROM ai_knowledge_documents WHERE id = v_id;
+  PERFORM pg_temp.expect_ok(v_status = 'archived', 'archive stores archived status');
+
+  -- RAG audience/language/department filters.
+  SELECT count(*) INTO v_count
+  FROM match_ai_knowledge_fts(v_a, 'evento', 10, 'guest', 'pt-BR', NULL);
+  PERFORM pg_temp.expect_ok(v_count = 1, 'guest can read approved both content');
+
+  SELECT count(*) INTO v_count
+  FROM match_ai_knowledge_fts(v_a, 'desayuno', 10, 'guest', 'es', NULL);
+  PERFORM pg_temp.expect_ok(v_count = 1, 'RAG respects language (es)');
+
+  SELECT count(*) INTO v_count
+  FROM match_ai_knowledge_fts(v_a, 'desayuno', 10, 'guest', 'pt-BR', NULL);
+  PERFORM pg_temp.expect_ok(v_count = 0, 'RAG excludes another language');
+
+  SELECT count(*) INTO v_count
+  FROM match_ai_knowledge_fts(v_a, 'evento', 10, 'staff', 'pt-BR', 'reception');
+  PERFORM pg_temp.expect_ok(v_count = 0, 'staff department scope excludes events content');
+
+  SELECT count(*) INTO v_count
+  FROM match_ai_knowledge_fts(v_a, 'evento', 10, 'staff', 'pt-BR', 'events');
+  PERFORM pg_temp.expect_ok(v_count = 1, 'staff department scope includes its own content');
+
+  -- Traceability table: direct insert denied to authenticated.
+  BEGIN
+    INSERT INTO ai_knowledge_uses (account_id, audience, language)
+    VALUES (v_a, 'guest', 'pt-BR');
+    RAISE EXCEPTION 'FAILED: direct ai_knowledge_uses insert was allowed';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: ai_knowledge_uses INSERT denied for authenticated';
+  END;
+
+  SELECT count(*) INTO v_count FROM hotel_audit_events
+  WHERE entity_type = 'knowledge' AND account_id = v_a
+    AND action IN ('knowledge.created', 'knowledge.submitted', 'knowledge.approved',
+                   'knowledge.version_created', 'knowledge.rejected', 'knowledge.archived');
+  PERFORM pg_temp.expect_ok(v_count >= 6, 'knowledge lifecycle actions are audited');
 END $$;
 
 RESET ROLE;

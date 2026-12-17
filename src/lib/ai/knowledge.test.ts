@@ -8,12 +8,20 @@ vi.mock('./embeddings', () => ({
 }))
 
 import { retrieveKnowledge, ingestDocument } from './knowledge'
+import { detectKnowledgeLanguage } from './knowledge-query'
 
 interface FakeState {
-  semantic: { id: string; content: string }[]
-  fts: { id: string; content: string }[]
+  semantic: {
+    id: string
+    document_id?: string | null
+    content: string
+    title?: string | null
+    version?: number | null
+    score?: number | null
+  }[]
+  fts: FakeState['semantic']
   chunkCount: number
-  rpcCalls: string[]
+  rpcCalls: { name: string; args?: Record<string, unknown> }[]
   inserted: Record<string, unknown>[] | null
   deletedIds: string[] | null
   existingChunkIds: string[]
@@ -34,8 +42,8 @@ function makeDb() {
     insertError: null,
   }
   const db = {
-    rpc: (name: string) => {
-      state.rpcCalls.push(name)
+    rpc: (name: string, args?: Record<string, unknown>) => {
+      state.rpcCalls.push({ name, args })
       if (name === 'match_ai_knowledge_semantic')
         return Promise.resolve({ data: state.semantic, error: null })
       if (name === 'match_ai_knowledge_fts')
@@ -72,6 +80,17 @@ function makeDb() {
   return { db: db as unknown as SupabaseClient, state }
 }
 
+function hit(id: string, content: string) {
+  return {
+    id,
+    document_id: `doc-${id}`,
+    content,
+    title: `Title ${id}`,
+    version: 2,
+    score: 0.9,
+  }
+}
+
 beforeEach(() => {
   h.embedTexts.mockReset()
   h.embedTexts.mockImplementation(async (_key: string, inputs: string[]) =>
@@ -95,45 +114,80 @@ describe('retrieveKnowledge', () => {
     expect(state.rpcCalls).toEqual([])
   })
 
-  it('uses lexical FTS only when there is no embeddings key', async () => {
+  it('uses lexical FTS only when there is no embeddings key and passes safe filters', async () => {
     const { db, state } = makeDb()
-    state.fts = [{ id: 'f1', content: 'F1' }]
+    state.fts = [hit('f1', 'F1')]
     const out = await retrieveKnowledge(db, 'acct', { embeddingsApiKey: null }, 'q')
-    expect(out).toEqual(['F1'])
-    expect(state.rpcCalls).toEqual(['match_ai_knowledge_fts'])
+    expect(out).toEqual([
+      { chunkId: 'f1', documentId: 'doc-f1', content: 'F1', title: 'Title f1', version: 2, score: 0.9 },
+    ])
+    expect(state.rpcCalls.map((c) => c.name)).toEqual(['match_ai_knowledge_fts'])
+    expect(state.rpcCalls[0].args).toMatchObject({
+      p_account_id: 'acct',
+      p_audience: 'guest',
+      p_language: null,
+      p_department: null,
+    })
     expect(h.embedTexts).not.toHaveBeenCalled()
+  })
+
+  it('passes audience, language and department for staff retrieval', async () => {
+    const { db, state } = makeDb()
+    state.fts = [hit('f1', 'F1')]
+    await retrieveKnowledge(db, 'acct', { embeddingsApiKey: null }, 'q', 3, {
+      audience: 'staff',
+      language: 'es',
+      department: 'events',
+    })
+    expect(state.rpcCalls[0].args).toMatchObject({
+      p_audience: 'staff',
+      p_language: 'es',
+      p_department: 'events',
+    })
+  })
+
+  it('ignores department for guest retrieval', async () => {
+    const { db, state } = makeDb()
+    state.fts = [hit('f1', 'F1')]
+    await retrieveKnowledge(db, 'acct', { embeddingsApiKey: null }, 'q', 3, {
+      audience: 'guest',
+      language: 'pt-BR',
+      department: 'events',
+    })
+    expect(state.rpcCalls[0].args).toMatchObject({
+      p_audience: 'guest',
+      p_language: 'pt-BR',
+      p_department: null,
+    })
   })
 
   it('uses semantic search when an embeddings key is present', async () => {
     const { db, state } = makeDb()
-    state.semantic = [
-      { id: 's1', content: 'S1' },
-      { id: 's2', content: 'S2' },
-      { id: 's3', content: 'S3' },
-    ]
+    state.semantic = [hit('s1', 'S1'), hit('s2', 'S2'), hit('s3', 'S3')]
     const out = await retrieveKnowledge(db, 'acct', { embeddingsApiKey: 'sk-x' }, 'q', 3)
-    expect(out).toEqual(['S1', 'S2', 'S3'])
+    expect(out.map((x) => x.content)).toEqual(['S1', 'S2', 'S3'])
     expect(h.embedTexts).toHaveBeenCalledTimes(1)
-    // Enough semantic hits → no FTS top-up.
-    expect(state.rpcCalls).toEqual(['match_ai_knowledge_semantic'])
+    expect(state.rpcCalls.map((c) => c.name)).toEqual(['match_ai_knowledge_semantic'])
   })
 
   it('tops up with FTS and dedupes when semantic is short', async () => {
     const { db, state } = makeDb()
-    state.semantic = [
-      { id: 's1', content: 'S1' },
-      { id: 's2', content: 'S2' },
-    ]
-    state.fts = [
-      { id: 's2', content: 'S2-dup' }, // dedup by id
-      { id: 'f1', content: 'F1' },
-    ]
+    state.semantic = [hit('s1', 'S1'), hit('s2', 'S2')]
+    state.fts = [hit('s2', 'S2-dup'), hit('f1', 'F1')]
     const out = await retrieveKnowledge(db, 'acct', { embeddingsApiKey: 'sk-x' }, 'q', 3)
-    expect(out).toEqual(['S1', 'S2', 'F1'])
-    expect(state.rpcCalls).toEqual([
+    expect(out.map((x) => x.content)).toEqual(['S1', 'S2', 'F1'])
+    expect(state.rpcCalls.map((c) => c.name)).toEqual([
       'match_ai_knowledge_semantic',
       'match_ai_knowledge_fts',
     ])
+  })
+})
+
+describe('detectKnowledgeLanguage', () => {
+  it('detects pt-BR by default, Spanish and English markers', () => {
+    expect(detectKnowledgeLanguage('Qual o horário do café da manhã?')).toBe('pt-BR')
+    expect(detectKnowledgeLanguage('¿Cuál es el horario del desayuno?')).toBe('es')
+    expect(detectKnowledgeLanguage('What time is breakfast?')).toBe('en')
   })
 })
 
@@ -145,7 +199,7 @@ describe('ingestDocument', () => {
     expect(h.embedTexts).toHaveBeenCalledTimes(1)
     expect(state.deletedIds).toEqual(['old-1', 'old-2'])
     expect(state.inserted).toHaveLength(1)
-    expect(state.inserted![0].embedding).toBe('[0,0]') // literal from mocked embed
+    expect(state.inserted![0].embedding).toBe('[0,0]')
     expect(state.inserted![0].account_id).toBe('acct')
   })
 
@@ -170,7 +224,6 @@ describe('ingestDocument', () => {
     h.embedTexts.mockRejectedValueOnce(embedError)
     const result = await ingestDocument(db, 'acct', { embeddingsApiKey: 'sk-x' }, 'doc-1', 'hello world')
     expect(result).toEqual({ keywordOnly: true, embedError })
-    // Chunks were inserted (lexical search works) despite the embed failure…
     expect(state.inserted).toHaveLength(1)
     expect(state.inserted![0].embedding).toBeNull()
   })

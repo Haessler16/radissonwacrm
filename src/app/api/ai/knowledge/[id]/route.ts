@@ -1,38 +1,33 @@
 import { NextResponse } from 'next/server'
-import { supabaseAdmin } from '@/lib/ai/admin-client'
-import {
-  getCurrentAccount,
-  requireRole,
-  toErrorResponse,
-} from '@/lib/auth/account'
+import { requireCapability, toErrorResponse } from '@/lib/auth/account'
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
-import { loadEmbeddingsKey } from '@/lib/ai/config'
-import { ingestDocument, type IngestResult } from '@/lib/ai/knowledge'
-import { AiError } from '@/lib/ai/types'
-import { getT } from '@/lib/i18n/translate'
-
-const t = getT('Api')
+import {
+  normalizeValidFrom,
+  normalizeValidTo,
+  validateKnowledgeInput,
+} from '@/lib/hotel/knowledge'
 
 type Params = { params: Promise<{ id: string }> }
 
-/**
- * GET /api/ai/knowledge/[id] — full document (any member).
- */
+const DOCUMENT_SELECT =
+  'id, question, title, content, category, department, audience, language, source, internal_notes, status, valid_from, valid_to, next_review_at, version, root_id, created_by, approved_by, approved_at, last_reviewed_at, rejection_reason, archived_at, created_at, updated_at'
+
+/** GET /api/ai/knowledge/[id] — full document within RLS scope. */
 export async function GET(_request: Request, { params }: Params) {
   try {
-    const { supabase, accountId } = await getCurrentAccount()
+    const { supabase, accountId } = await requireCapability('knowledge.read')
     const { id } = await params
     const { data, error } = await supabase
       .from('ai_knowledge_documents')
-      .select('id, title, content, updated_at')
+      .select(DOCUMENT_SELECT)
       .eq('account_id', accountId)
       .eq('id', id)
       .maybeSingle()
     if (error) {
       console.error('[ai/knowledge/[id] GET] error:', error)
-      return NextResponse.json({ error: t('ai.knowledge.loadDocFailed') }, { status: 500 })
+      return NextResponse.json({ error: 'Não foi possível carregar o artigo.' }, { status: 500 })
     }
-    if (!data) return NextResponse.json({ error: t('common.notFound') }, { status: 404 })
+    if (!data) return NextResponse.json({ error: 'Artigo não encontrado.' }, { status: 404 })
     return NextResponse.json(data)
   } catch (err) {
     return toErrorResponse(err)
@@ -40,111 +35,93 @@ export async function GET(_request: Request, { params }: Params) {
 }
 
 /**
- * PATCH /api/ai/knowledge/[id]  (admin+) — update title/content and
- * re-index when the content changed.
+ * PATCH /api/ai/knowledge/[id]
+ * Edit through the lifecycle RPC. Editing an approved version returns a
+ * NEW draft id (`new_version: true`); the published row stays untouched.
  */
 export async function PATCH(request: Request, { params }: Params) {
   try {
-    const { supabase, accountId, userId } = await requireRole('admin')
+    const { supabase, userId } = await requireCapability('knowledge.update')
     const limit = checkRateLimit(`ai-kb:${userId}`, RATE_LIMITS.adminAction)
     if (!limit.success) return rateLimitResponse(limit)
 
     const { id } = await params
     const body = await request.json().catch(() => null)
-    const title = typeof body?.title === 'string' ? body.title.trim() : undefined
-    const content = typeof body?.content === 'string' ? body.content.trim() : undefined
-    if (title === undefined && content === undefined) {
-      return NextResponse.json({ error: t('ai.knowledge.nothingToUpdate') }, { status: 400 })
-    }
-    if (title !== undefined && !title) {
-      return NextResponse.json({ error: t('common.titleEmpty') }, { status: 400 })
-    }
-    if (content !== undefined && !content) {
-      return NextResponse.json({ error: t('ai.knowledge.contentEmpty') }, { status: 400 })
+    if (!body || typeof body !== 'object') {
+      return NextResponse.json({ error: 'Corpo JSON inválido.' }, { status: 400 })
     }
 
-    const update: Record<string, string> = {}
-    if (title !== undefined) update.title = title
-    if (content !== undefined) update.content = content
+    const input = {
+      title: typeof body.title === 'string' ? body.title : '',
+      question: typeof body.question === 'string' ? body.question : null,
+      content: typeof body.content === 'string' ? body.content : '',
+      category: typeof body.category === 'string' ? body.category : 'other',
+      department: typeof body.department === 'string' ? body.department : 'reception',
+      audience: typeof body.audience === 'string' ? body.audience : '',
+      language: typeof body.language === 'string' ? body.language : 'pt-BR',
+      source: typeof body.source === 'string' ? body.source : null,
+      internalNotes: typeof body.internal_notes === 'string' ? body.internal_notes : null,
+      validFrom: typeof body.valid_from === 'string' ? body.valid_from : null,
+      validTo: typeof body.valid_to === 'string' ? body.valid_to : null,
+      nextReviewAt: typeof body.next_review_at === 'string' ? body.next_review_at : null,
+    }
+    const errors = validateKnowledgeInput(input)
+    if (errors.length > 0) {
+      return NextResponse.json({ error: errors[0], errors }, { status: 400 })
+    }
 
-    const { data: updated, error } = await supabase
-      .from('ai_knowledge_documents')
-      .update(update)
-      .eq('account_id', accountId)
-      .eq('id', id)
-      .select('id')
-      .maybeSingle()
+    const { data: targetId, error } = await supabase.rpc('knowledge_update_document', {
+      p_id: id,
+      p_title: input.title.trim(),
+      p_question: input.question?.trim() || null,
+      p_content: input.content.trim(),
+      p_category: input.category,
+      p_department: input.department,
+      p_audience: input.audience,
+      p_language: input.language.trim(),
+      p_source: input.source?.trim() || null,
+      p_internal_notes: input.internalNotes?.trim() || null,
+      p_valid_from: normalizeValidFrom(input.validFrom),
+      p_valid_to: normalizeValidTo(input.validTo),
+      p_next_review_at: input.nextReviewAt || null,
+    })
     if (error) {
-      console.error('[ai/knowledge/[id] PATCH] error:', error)
-      return NextResponse.json({ error: t('ai.knowledge.updateDocFailed') }, { status: 500 })
-    }
-    if (!updated) return NextResponse.json({ error: t('common.notFound') }, { status: 404 })
-
-    if (content !== undefined) {
-      // SEC-04 (migration 071): the embeddings key is not readable by
-      // `authenticated`, so the config row is loaded with the service role.
-      const { key: embeddingsApiKey, corrupt } = await loadEmbeddingsKey(
-        supabaseAdmin(),
-        accountId,
+      console.error('[ai/knowledge/[id] PATCH] rpc error:', error)
+      return NextResponse.json(
+        { error: error.message || 'Não foi possível atualizar o artigo.' },
+        { status: 400 },
       )
-      let ingest: IngestResult
-      try {
-        ingest = await ingestDocument(supabase, accountId, { embeddingsApiKey }, id, content)
-      } catch (err) {
-        const message = err instanceof AiError ? err.message : t('ai.knowledge.indexingFailed')
-        console.error('[ai/knowledge/[id] PATCH] ingest error:', err)
-        return NextResponse.json(
-          {
-            success: true,
-            warning: t('ai.knowledge.updatedNotIndexed', { message }),
-          },
-          { status: 200 },
-        )
-      }
-      if (ingest.keywordOnly) {
-        const message =
-          ingest.embedError instanceof AiError
-            ? ingest.embedError.message
-            : t('ai.knowledge.indexingFailed')
-        console.error('[ai/knowledge/[id] PATCH] embedding error:', ingest.embedError)
-        return NextResponse.json({
-          success: true,
-          keyword_only: true,
-          warning: t('ai.knowledge.updatedIndexFailed', { message }),
-        })
-      }
-      if (corrupt) {
-        return NextResponse.json({
-          success: true,
-          warning:
-            t('ai.knowledge.updatedKeywordOnly'),
-        })
-      }
     }
 
-    return NextResponse.json({ success: true })
+    return NextResponse.json({
+      success: true,
+      id: targetId,
+      new_version: targetId !== id,
+      status: targetId !== id ? 'draft' : 'updated',
+    })
   } catch (err) {
     return toErrorResponse(err)
   }
 }
 
 /**
- * DELETE /api/ai/knowledge/[id]  (admin+) — chunks cascade.
+ * DELETE /api/ai/knowledge/[id]
+ * Legacy endpoint kept for compatibility: it archives (never hard-deletes)
+ * through the audited RPC.
  */
 export async function DELETE(_request: Request, { params }: Params) {
   try {
-    const { supabase, accountId } = await requireRole('admin')
+    const { supabase } = await requireCapability('knowledge.archive')
     const { id } = await params
-    const { error } = await supabase
-      .from('ai_knowledge_documents')
-      .delete()
-      .eq('account_id', accountId)
-      .eq('id', id)
+    const { error } = await supabase.rpc('knowledge_archive_document', { p_id: id })
     if (error) {
-      console.error('[ai/knowledge/[id] DELETE] error:', error)
-      return NextResponse.json({ error: t('ai.knowledge.deleteDocFailed') }, { status: 500 })
+      console.error('[ai/knowledge/[id] DELETE] rpc error:', error)
+      return NextResponse.json(
+        { error: error.message || 'Não foi possível arquivar o artigo.' },
+        { status: 400 },
+      )
     }
-    return NextResponse.json({ success: true })
+    return NextResponse.json({ success: true, archived: true })
   } catch (err) {
     return toErrorResponse(err)
   }

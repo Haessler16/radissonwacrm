@@ -3,7 +3,11 @@ import { requireRole, toErrorResponse } from '@/lib/auth/account'
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
 import { loadAiConfig } from '@/lib/ai/config'
 import { buildConversationContext } from '@/lib/ai/context'
-import { retrieveKnowledge } from '@/lib/ai/knowledge'
+import {
+  detectKnowledgeLanguage,
+  recordKnowledgeUses,
+  retrieveKnowledge,
+} from '@/lib/ai/knowledge'
 import { generateReply } from '@/lib/ai/generate'
 import { buildSystemPrompt } from '@/lib/ai/defaults'
 import { latestUserMessage } from '@/lib/ai/query'
@@ -94,19 +98,23 @@ export async function POST(request: Request) {
       )
     }
 
-    // Ground the draft in the account's knowledge base (best-effort —
-    // returns [] when there's no KB or retrieval fails).
-    const knowledge = await retrieveKnowledge(
+    // Ground the draft in approved knowledge (best-effort — returns []
+    // when there is no compatible evidence or retrieval fails).
+    const lastUserText = latestUserMessage(messages)
+    const language = detectKnowledgeLanguage(lastUserText)
+    const hits = await retrieveKnowledge(
       supabase,
       accountId,
       config,
-      latestUserMessage(messages),
+      lastUserText,
+      5,
+      { audience: 'guest', language },
     )
 
     const systemPrompt = buildSystemPrompt({
       userPrompt: config.systemPrompt,
       mode: 'draft',
-      knowledge,
+      knowledge: hits.map((hit) => hit.content),
     })
 
     const { text, usage } = await generateReply({ config, systemPrompt, messages })
@@ -118,13 +126,23 @@ export async function POST(request: Request) {
     //    if the service-role key is unset — that must not 500 the draft);
     after(async () => {
       try {
-        await logAiUsage(supabaseAdmin(), {
+        const admin = supabaseAdmin()
+        await logAiUsage(admin, {
           accountId,
           conversationId,
           mode: 'draft',
           provider: config.provider,
           model: config.model,
           usage,
+        })
+        await recordKnowledgeUses(admin, {
+          accountId,
+          conversationId,
+          messageId: null,
+          hits,
+          audience: 'guest',
+          language,
+          handoff: false,
         })
       } catch (logErr) {
         console.error('[ai/draft] usage log skipped:', logErr)
