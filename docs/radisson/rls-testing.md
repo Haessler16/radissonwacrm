@@ -19,6 +19,39 @@ quando uma política muda.
 A suíte **não** entra no `npm test`: sem `RLS_SUITE=1` ela aparece como 30
 testes ignorados. Isso mantém o teste offline e sem dependência de Docker.
 
+### 1.1 Checagens SQL diretas (`npm run test:rls:sql`)
+
+A suíte acima fala com a API. As mesmas políticas, e os triggers, também podem
+ser exercitadas direto no Postgres, que é como o roteiro da Ficha 02 foi
+levantado à mão. Esse roteiro está versionado em
+`supabase/ci/hotel-rls-checks.sql`:
+
+```bash
+npx supabase db reset --local
+npm run test:rls:sql
+```
+
+O script abre uma transação, cria cinco usuários (`auth.users`, o trigger de
+signup cria contas e perfis), move três deles para a conta A, monta conversas,
+mensagens, conhecimento com chunks, documentos de hotel e auditoria, e então
+assume `authenticated` com o `request.jwt.claims` de cada usuário. Cada
+verificação imprime `ok: …`; qualquer resultado diferente do esperado levanta
+exceção e o psql sai com código diferente de zero (`ON_ERROR_STOP=1`). O
+arquivo termina em `ROLLBACK`, então não deixa linha nenhuma — pode rodar
+sobre um banco de desenvolvimento com dados.
+
+Cobre 49 asserções: 20 capacidades por papel (5 papéis), escopo por
+departamento do papel `events`, recepcionista (responder sim, supervisionar
+não, atribuir só o que já é seu, autoelevação recusada, `full_name` liberado),
+consulta (lê tudo, não responde, não insere mensagem, não vê documento nem
+auditoria), isolamento da conta B em conversas, mensagens, documentos,
+auditoria, RAG e `has_capability`, o filtro do RAG (rascunho nunca sai,
+conteúdo interno oculto para a consulta) e o trigger `status` ↔
+`hotel_status` nas duas direções.
+
+Diferente do runner do vitest, este não pede a API nem chaves: só o container
+`supabase_db_*` no ar. Também não entra em CI por enquanto (ver §4).
+
 ## 2. O que ela monta
 
 Oito contas de teste por execução, criadas pela API admin do GoTrue e removidas
@@ -92,7 +125,10 @@ da Recepcionista e some depois da exclusão do Admin.
    testes de contrato por leitura de SQL (`src/lib/auth/*migration.test.ts`),
    mas não são chamadas com sessão real nesta suíte.
 4. **CI.** Não foi criado workflow. Para rodar em CI é preciso um job que suba
-   `supabase start` e execute `npm run test:rls`.
+   `supabase start` e execute `npm run test:rls`. O
+   `supabase/ci/hotel-rls-checks.sql` também não está ligado ao
+   `.github/workflows/migrations.yml`, que já sobe a stack e roda
+   `supabase db reset` — encaixá-lo lá é uma linha.
 5. **Ambiente alvo.** A suíte roda em base local limpa. Continua aberto o item
    1.2: confirmar no ambiente alvo que a 032 (e as demais migrações de
    segurança) estão aplicadas.

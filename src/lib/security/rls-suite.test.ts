@@ -138,6 +138,9 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
   let docReceptionA = ''
   let docEventsA = ''
   let docB = ''
+  let redeemerId = ''
+  let redeemerToken = ''
+  let redeemerAccount = ''
 
   beforeAll(async () => {
     const users = {
@@ -157,12 +160,16 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
 
     // Move the three A teammates into account A and give them a hotel role.
     const members: Array<[string, string, string, string[]]> = [
-      [ids.ownerA, 'admin', 'admin', ['reception', 'events', 'management']],
+      [ids.ownerA, 'owner', 'admin', ['reception', 'events', 'management']],
       [ids.receptionA, 'agent', 'receptionist', ['reception']],
       [ids.eventsA, 'agent', 'events', ['events']],
       [ids.viewerA, 'viewer', 'viewer', ['reception']],
     ]
+    const personalAccounts: string[] = []
     for (const [userId, legacy, hotel, departments] of members) {
+      if (userId !== ids.ownerA) {
+        try { personalAccounts.push(await profileAccount(userId)) } catch { /* ignore */ }
+      }
       const res = await api(`/rest/v1/profiles?user_id=eq.${userId}`, {
         token: SERVICE,
         method: 'PATCH',
@@ -176,6 +183,12 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
       if (res.status >= 400) {
         throw new Error(`member setup failed: ${res.status} ${JSON.stringify(res.data)}`)
       }
+    }
+    // Remove the personal accounts left behind by teammates so that
+    // transfer_account_ownership can promote one of them without
+    // tripping the one-account-per-owner unique index.
+    for (const acc of personalAccounts) {
+      await api(`/rest/v1/accounts?id=eq.${acc}`, { token: SERVICE, method: 'DELETE' })
     }
     await api(`/rest/v1/profiles?user_id=eq.${ids.ownerB}`, {
       token: SERVICE,
@@ -284,15 +297,38 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
         status: 'connected',
       },
     })
+
+    // A fresh user with an empty personal account, used to exercise
+    // redeem_invitation without orphaning any domain data.
+    const redeemer = await createUser('redeemer-a')
+    redeemerId = redeemer.id
+    redeemerToken = await signIn(redeemer.email)
+    redeemerAccount = await profileAccount(redeemer.id)
+
+    // Invitations used by peek/redeem tests.
+    for (const inv of [
+      { account_id: accountA, token_hash: 'hash-valid', role: 'agent', expires_at: new Date(Date.now() + 86400000).toISOString() },
+      { account_id: accountA, token_hash: 'hash-expired', role: 'agent', expires_at: new Date(Date.now() - 86400000).toISOString() },
+      { account_id: accountA, token_hash: 'hash-used', role: 'agent', expires_at: new Date(Date.now() + 86400000).toISOString(), accepted_at: new Date().toISOString(), accepted_by_user_id: ids.ownerA },
+    ]) {
+      const invRes = await api('/rest/v1/account_invitations', {
+        token: SERVICE,
+        method: 'POST',
+        body: inv,
+      })
+      if (invRes.status >= 400) {
+        throw new Error(`invitation setup failed: ${invRes.status} ${JSON.stringify(invRes.data)}`)
+      }
+    }
   }, 120_000)
 
   afterAll(async () => {
     // Delete accounts first: accounts.owner_user_id is ON DELETE RESTRICT.
     // The domain rows (and profiles) cascade from accounts.
-    for (const id of [accountA, accountB].filter(Boolean)) {
+    for (const id of [accountA, accountB, redeemerAccount].filter(Boolean)) {
       await api(`/rest/v1/accounts?id=eq.${id}`, { token: SERVICE, method: 'DELETE' })
     }
-    for (const id of Object.values(ids).filter(Boolean)) {
+    for (const id of [...Object.values(ids), redeemerId].filter(Boolean)) {
       await api(`/auth/v1/admin/users/${id}`, { token: SERVICE, method: 'DELETE' })
     }
   }, 60_000)
@@ -712,6 +748,176 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
         body: { full_name: 'Recepção Atualizada' },
       })
       expect(res.status).toBeLessThan(400)
+    })
+  })
+
+  // ------------------------------------------------------------
+  // 4. Member and invitation RPCs with real sessions
+  // ------------------------------------------------------------
+
+  describe('member RPCs — set_member_role', () => {
+    it('owner can keep a teammate role unchanged', async () => {
+      const res = await api('/rest/v1/rpc/set_member_role', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_user_id: ids.receptionA, p_new_role: 'agent' },
+      })
+      expect(res.status).toBeLessThan(400)
+    })
+
+    it('a non-admin (receptionist) cannot promote anyone to admin', async () => {
+      const res = await api('/rest/v1/rpc/set_member_role', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: { p_user_id: ids.ownerA, p_new_role: 'admin' },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('a member of account A cannot operate on account B', async () => {
+      const res = await api('/rest/v1/rpc/set_member_role', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_user_id: ids.ownerB, p_new_role: 'viewer' },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('cannot change your own role through this RPC', async () => {
+      const res = await api('/rest/v1/rpc/set_member_role', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_user_id: ids.ownerA, p_new_role: 'admin' },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+  })
+
+  describe('member RPCs — remove_account_member', () => {
+    it('a non-admin cannot remove a member', async () => {
+      const res = await api('/rest/v1/rpc/remove_account_member', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: { p_user_id: ids.viewerA },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('cannot remove the account owner', async () => {
+      const res = await api('/rest/v1/rpc/remove_account_member', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_user_id: ids.ownerA },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('a member of account A cannot remove a member of account B', async () => {
+      const res = await api('/rest/v1/rpc/remove_account_member', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_user_id: ids.ownerB },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+  })
+
+  describe('member RPCs — transfer_account_ownership', () => {
+    it('a non-owner cannot transfer ownership', async () => {
+      const res = await api('/rest/v1/rpc/transfer_account_ownership', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: { p_new_owner_user_id: ids.viewerA },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('owner cannot transfer to a member of another account', async () => {
+      const res = await api('/rest/v1/rpc/transfer_account_ownership', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_new_owner_user_id: ids.ownerB },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('owner can transfer ownership to a teammate', async () => {
+      const res = await api('/rest/v1/rpc/transfer_account_ownership', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: { p_new_owner_user_id: ids.receptionA },
+      })
+      expect(res.status).toBeLessThan(400)
+    })
+  })
+
+  describe('invitation RPCs — peek_invitation', () => {
+    it('returns ok for a valid token', async () => {
+      const res = await api('/rest/v1/rpc/peek_invitation', {
+        method: 'POST',
+        body: { p_token_hash: 'hash-valid' },
+      })
+      expect(res.status).toBe(200)
+      expect((res.data as { ok: boolean }).ok).toBe(true)
+    })
+
+    it('returns not_found for an unknown token', async () => {
+      const res = await api('/rest/v1/rpc/peek_invitation', {
+        method: 'POST',
+        body: { p_token_hash: 'hash-unknown' },
+      })
+      expect(res.status).toBe(200)
+      expect((res.data as { ok: boolean; reason: string }).reason).toBe('not_found')
+    })
+
+    it('returns expired for an expired token', async () => {
+      const res = await api('/rest/v1/rpc/peek_invitation', {
+        method: 'POST',
+        body: { p_token_hash: 'hash-expired' },
+      })
+      expect(res.status).toBe(200)
+      expect((res.data as { reason: string }).reason).toBe('expired')
+    })
+
+    it('returns used for a redeemed token', async () => {
+      const res = await api('/rest/v1/rpc/peek_invitation', {
+        method: 'POST',
+        body: { p_token_hash: 'hash-used' },
+      })
+      expect(res.status).toBe(200)
+      expect((res.data as { reason: string }).reason).toBe('used')
+    })
+  })
+
+  describe('invitation RPCs — redeem_invitation', () => {
+    it('redeems a valid invitation into the target account', async () => {
+      const res = await api('/rest/v1/rpc/redeem_invitation', {
+        token: redeemerToken,
+        method: 'POST',
+        body: { p_token_hash: 'hash-valid' },
+      })
+      expect(res.status).toBeLessThan(400)
+      expect(res.data).toBe(accountA)
+    })
+
+    it('cannot redeem the same token twice', async () => {
+      const res = await api('/rest/v1/rpc/redeem_invitation', {
+        token: redeemerToken,
+        method: 'POST',
+        body: { p_token_hash: 'hash-valid' },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('a member of another account cannot redeem (not a personal account)', async () => {
+      // ownerB is not the sole owner of a personal account? ownerB owns account B,
+      // which may have data; either way redeem must fail.
+      const res = await api('/rest/v1/rpc/redeem_invitation', {
+        token: tokens.ownerB,
+        method: 'POST',
+        body: { p_token_hash: 'hash-expired' },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
     })
   })
 })

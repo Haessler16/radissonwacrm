@@ -131,6 +131,7 @@ export class MockWhatsAppProvider implements WhatsAppProvider {
     wamid?: string
     name?: string
     timestamp?: number
+    phoneNumberId?: string
   }): unknown {
     return {
       object: 'whatsapp_business_account',
@@ -142,7 +143,7 @@ export class MockWhatsAppProvider implements WhatsAppProvider {
               field: 'messages',
               value: {
                 messaging_product: 'whatsapp',
-                metadata: { phone_number_id: 'mock-phone-number' },
+                metadata: { phone_number_id: input.phoneNumberId ?? 'mock-phone-number' },
                 contacts: [
                   {
                     profile: { name: input.name ?? 'Hóspede de teste' },

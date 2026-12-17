@@ -60,12 +60,11 @@ a partir de `whatsapp_config` (lido com service role desde a 071).
 
 ## 5. O que ainda não está ligado
 
-O webhook (`src/app/api/whatsapp/webhook/route.ts`) e o envio
-(`src/lib/whatsapp/send-message.ts`, `flows/meta-send.ts`,
-`automations/meta-send.ts`) **continuam chamando `meta-api.ts` diretamente**.
-O provider está pronto e testado, mas os call sites são as etapas 2.4 e 2.5 do
-`adaptation-plan.md`. Também ainda não existe a rota
-`/api/dev/mock/inbound` que alimenta o inbox com o mock.
+O envio de texto (`src/lib/whatsapp/send-message.ts`) já resolve o provider via
+`getWhatsAppProvider()`; os demais tipos (mídia, template, interativo) ainda
+chamam `meta-api.ts` diretamente. A rota de desenvolvimento
+`/api/dev/mock/inbound` alimenta o inbox com o mock. O webhook ainda
+processa o envelope Meta cru; sua migração para `parseWebhook` é a etapa 2.4.
 
 Isso é intencional: trocar o caminho de envio é uma mudança de
 comportamento que merece teste de equivalência próprio, e a ficha pede

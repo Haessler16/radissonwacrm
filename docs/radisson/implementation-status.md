@@ -60,6 +60,7 @@ executados; as migrações rodaram em base local limpa (`supabase db reset`).
 - `supabase/migrations/074_redeem_invitation_hotel_tables.sql`
 
 **Testes**
+- `supabase/ci/hotel-rls-checks.sql` + `npm run test:rls:sql` (SQL direto no Postgres local)
 - `src/lib/security/rls-suite.test.ts` + `scripts/rls-suite.mjs` (integração, fora do `npm test`)
 - `src/lib/hotel/capabilities.test.ts`
 - `src/lib/hotel/conversations.test.ts`
@@ -92,7 +93,11 @@ executados; as migrações rodaram em base local limpa (`supabase db reset`).
 ## 5. Prova no banco local
 
 `supabase db reset` aplicou 74/74 migrações. Roteiro com 5 usuários fictícios e
-duas contas (`/tmp/hotel_rls_check.sql`, fora do repositório):
+duas contas, agora versionado em `supabase/ci/hotel-rls-checks.sql` e
+executável com `npm run test:rls:sql` (roda em transação e termina em
+`ROLLBACK`, sem deixar linhas). Verificado em 2026-12-14, três execuções
+seguidas sobre `db reset` limpo, 49 asserções verdes e zero resíduos em
+`auth.users`, `accounts` e `conversations`:
 
 | Verificação | Resultado |
 |---|---|

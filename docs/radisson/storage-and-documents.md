@@ -45,7 +45,9 @@ confere a tabela e grava o log.
 ## 4. RLS
 
 - `SELECT` exige `documents.read` no departamento do documento; documento
-  `guest_personal` exige também `conversation.supervise`.
+  `guest_personal` exige também supervisão em nível de conta
+  (`conversation.supervise` sem departamento — apenas admin e supervisor),
+  e não apenas no departamento do documento.
 - `INSERT` exige `documents.upload` e `uploaded_by = auth.uid()`.
 - `UPDATE` exige `documents.delete` ou o autor ainda em rascunho/pendente.
 - `DELETE` exige `documents.delete`.

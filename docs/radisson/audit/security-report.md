@@ -23,7 +23,7 @@
 | SEC-09 | `is_account_member` ordinal não expressa âmbito | High (de desenho) | Confirmado |
 | SEC-10 | Migrações `050` e `056` ausentes — risco de drift | Low | Confirmado |
 | SEC-11 | `conversations.assigned_agent_id` sem FK | Low | Confirmado |
-| SEC-12 | Nenhum teste E2E ou de RLS | Low | **Mitigado em 2026-12-14** — `npm run test:rls`, 30 testes |
+| SEC-12 | Nenhum teste E2E ou de RLS | Low | **Mitigado parcialmente em 2026-12-14** — tabelas + RPCs de conta/convite; faltam Route Handlers e Storage |
 | SEC-13 | `role` legado em `profiles` | Informational | Confirmado |
 | SEC-14 | Conversa pode ser fechada sem motivo nem autor registrado | Low | Confirmado |
 | SEC-15 | Política de leitura de `avatars` só permite o próprio usuário | Informational | Confirmado |
@@ -370,14 +370,16 @@ WHERE c.assigned_agent_id IS NOT NULL AND u.id IS NULL;
 ### SEC-12 — Nenhum teste E2E ou de RLS
 
 **Severidade:** Low
-**Estado:** **Mitigado em 2026-12-14** (Fase 1.4)
-**Arquivo:** `src/lib/security/rls-suite.test.ts`, `scripts/rls-suite.mjs`, `npm run test:rls`
+**Estado:** **Mitigado parcialmente em 2026-12-14** (Fase 1.4)
+**Arquivo:** `src/lib/security/rls-suite.test.ts`, `scripts/rls-suite.mjs`, `npm run test:rls`, `supabase/ci/hotel-rls-checks.sql` + `npm run test:rls:sql`
 
 **Impacto (histórico):** os testes cobriam funções puras com dublês. Nada provava que a RLS bloqueia. A migração de papéis não tinha rede.
 
 **O que foi feito:** suíte de integração que fala com Postgres + GoTrue + PostgREST reais da stack local. Cria cinco usuários fictícios em duas contas, usa tokens de sessão reais e exercita as políticas atuais (072–074). Fica fora do `npm test` (30 testes ignorados) e roda com `npm run test:rls`.
 
-**Verificado por execução (2026-12-14, duas execuções seguidas):** 30/30 testes verdes em ~1,2 s cada.
+**Checagens SQL diretas:** o roteiro manual da Fase 1.4 (cinco usuários, duas contas, políticas e triggers) ficou versionado em `supabase/ci/hotel-rls-checks.sql`, executável com `npm run test:rls:sql` após `supabase db reset`. Ele assume `authenticated` com o JWT de cada usuário, imprime `ok:` por asserção e termina em `ROLLBACK`. Verificado em 2026-12-14, três execuções seguidas: 49 asserções verdes, zero resíduos em `auth.users`, `accounts` e `conversations`.
+
+**Verificado por execução (2026-12-14, duas execuções seguidas):** 47/47 testes verdes em ~1,5 s cada.
 
 | Verificação | Resultado |
 |---|---|
@@ -395,7 +397,13 @@ WHERE c.assigned_agent_id IS NOT NULL AND u.id IS NULL;
 | SEC-04: Consulta lê colunas seguras de `whatsapp_config` e recebe 42501 em `access_token`; `ai_configs.api_key` recusado | ✅ |
 | Autoelevação: `hotel_role`/`departments` do próprio perfil recusados; `full_name` continua editável | ✅ |
 
-**Pendente (registrado em `docs/radisson/rls-testing.md`):** a suíte cobre tabelas e as RPCs de conhecimento/capacidade, não cada Route Handler nem as políticas de Storage; não roda em CI (não há workflow novo); a confirmação da migração 032 em ambiente alvo continua sendo o item 1.2.
+**Mitigado parcialmente — o que ainda falta (não ler como fechado):**
+- **Route Handlers** do Next.js: a suíte fala com PostgREST/RLS direto, não exercita os handlers (`/api/whatsapp/send`, `/api/whatsapp/react`, `/api/ai/autoreply/[conversationId]`, etc.) nem a resolução de `requireRole`/`requireCapability`. Um handler que esqueça a checagem de papel não é pego.
+- **Storage**: políticas de `storage.objects` (buckets `avatars`, mídia de fluxo) não são exercitadas com sessões reais.
+- **CI**: não há workflow que rode `npm run test:rls` ou `npm run test:rls:sql`; a execução depende de stack local.
+- **Ambiente alvo**: a confirmação de que a migração 032 (e 055, 066, 067, 069) está aplicada continua sendo o item 1.2.
+
+**Coberto hoje:** tabelas de domínio, knowledge/capability RPCs, e os RPCs de conta/convite (`set_member_role`, `remove_account_member`, `transfer_account_ownership`, `peek_invitation`, `redeem_invitation`), incluindo tentativas cross-account e de escalada de privilégio.
 
 ---
 

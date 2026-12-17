@@ -39,6 +39,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:rls": "node scripts/rls-suite.mjs",
+    "test:rls:sql": "docker exec -i \"$(docker ps --filter name=supabase_db_ --format '{{.Names}}' | head -n 1)\" psql -U postgres -d postgres -v ON_ERROR_STOP=1 < supabase/ci/hotel-rls-checks.sql",
     "secrets:reencrypt": "node scripts/require-node.mjs && node --experimental-strip-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --env-file-if-exists=.env.local scripts/reencrypt-secrets.mts"
   },
   "dependencies": {

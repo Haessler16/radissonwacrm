@@ -30,6 +30,12 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { createClient } from "@/lib/supabase/server";
 import { hasMinRole, isAccountRole, type AccountRole } from "./roles";
+import { resolveHotelRole } from "@/lib/hotel/capabilities";
+import {
+  capabilityScope,
+  hasCapability,
+} from "@/lib/hotel/capabilities";
+import type { HotelDepartment, HotelPermission, HotelRole } from "@/lib/hotel/types";
 import { getT } from "@/lib/i18n/translate";
 
 const t = getT("LibErrors.auth");
@@ -90,6 +96,10 @@ export interface AccountContext {
   accountId: string;
   /** Caller's role within their account. */
   role: AccountRole;
+  /** Caller's hotel role (derived from hotel_role or legacy account_role). */
+  hotelRole: HotelRole;
+  /** Departments the caller belongs to. */
+  departments: HotelDepartment[];
   /** Lightweight account meta — id + name. */
   account: { id: string; name: string };
 }
@@ -119,7 +129,7 @@ export async function getCurrentAccount(): Promise<AccountContext> {
 
   const { data, error } = await supabase
     .from("profiles")
-    .select("account_id, account_role")
+    .select("account_id, account_role, hotel_role, departments")
     .eq("user_id", user.id)
     .maybeSingle();
 
@@ -166,11 +176,21 @@ export async function getCurrentAccount(): Promise<AccountContext> {
     throw new ForbiddenError(t("notLinked"));
   }
 
+  const hotelRole = resolveHotelRole(
+    data.hotel_role as HotelRole | null,
+    data.account_role,
+  );
+  const departments = Array.isArray(data.departments) && data.departments.length > 0
+    ? (data.departments as HotelDepartment[])
+    : (['reception'] as HotelDepartment[]);
+
   return {
     supabase,
     userId: user.id,
     accountId: data.account_id,
     role: data.account_role,
+    hotelRole,
+    departments,
     account: { id: account.id, name: account.name },
   };
 }
@@ -188,6 +208,45 @@ export async function requireRole(min: AccountRole): Promise<AccountContext> {
     throw new ForbiddenError(
       t("requiresRole", { min: t(`roleNames.${min}`) }),
     );
+  }
+  return ctx;
+}
+
+/**
+ * Resolve the caller's account context and enforce a capability from the
+ * hotel matrix (the same one RLS uses), instead of the legacy ordinal
+ * role ladder. Throws `ForbiddenError` when the caller has no scope for
+ * the capability.
+ *
+ * A resource `department` / assignment / ownership context can be passed
+ * to mirror `has_capability(...)`; when omitted, any non-`none` scope is
+ * enough (the route-level gate; row-level checks still run through RLS).
+ */
+export async function requireCapability(
+  capability: HotelPermission,
+  context: {
+    department?: HotelDepartment | null;
+    assignedToCaller?: boolean;
+    createdByCaller?: boolean;
+  } = {},
+): Promise<AccountContext> {
+  const ctx = await getCurrentAccount();
+  const scope = capabilityScope(ctx.hotelRole, capability);
+  if (scope === 'none') {
+    throw new ForbiddenError(t('forbidden'));
+  }
+  if (
+    context.department != null ||
+    context.assignedToCaller != null ||
+    context.createdByCaller != null
+  ) {
+    const ok = hasCapability(ctx.hotelRole, capability, {
+      department: context.department ?? null,
+      departments: ctx.departments,
+      assignedToCaller: context.assignedToCaller,
+      createdByCaller: context.createdByCaller,
+    });
+    if (!ok) throw new ForbiddenError(t('forbidden'));
   }
   return ctx;
 }

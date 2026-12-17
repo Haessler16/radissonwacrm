@@ -22,7 +22,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import {
-  sendTextMessage,
   sendTemplateMessage,
   sendMediaMessage,
   sendInteractiveButtons,
@@ -35,6 +34,7 @@ import {
   type InteractiveMessagePayload,
 } from '@/lib/whatsapp/interactive';
 import { encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption';
+import { getWhatsAppProvider } from '@/lib/whatsapp/providers';
 import { loadMetaCredentials } from '@/lib/whatsapp/credentials';
 import { supabaseAdmin } from '@/lib/flows/admin-client';
 import {
@@ -259,33 +259,51 @@ export async function sendMessageToConversation(
   const hasValidPhone = resolvedTarget.isPhone;
   const sanitizedPhone = hasValidPhone ? sendTarget : '';
 
+  // Resolve the transport provider for this send. The mock is refused in
+  // production at construction time (two independent guards), so reaching
+  // it here in a production build throws before any network call.
+  const provider = getWhatsAppProvider();
+  const isMock = provider.kind === 'mock';
+
   // WhatsApp credential, account-scoped (single reader: lib/whatsapp/credentials).
-  const creds = await loadMetaCredentials(accountId);
-  if (!creds.ok) {
-    throw new SendMessageError(
-      'whatsapp_not_configured',
-      'WhatsApp not configured. Please set up your WhatsApp integration first.',
-      400
-    );
-  }
+  // The mock carries no credential and no config row, so it skips this read
+  // and uses placeholder values that the provider ignores.
+  let configId = '';
+  let phoneNumberId = '';
+  let accessToken = '';
+  let storedAccessToken = '';
+  if (!isMock) {
+    const creds = await loadMetaCredentials(accountId);
+    if (!creds.ok) {
+      throw new SendMessageError(
+        'whatsapp_not_configured',
+        'WhatsApp not configured. Please set up your WhatsApp integration first.',
+        400
+      );
+    }
+    configId = creds.credentials.id;
+    phoneNumberId = creds.credentials.phoneNumberId;
+    accessToken = creds.credentials.accessToken;
+    storedAccessToken = creds.credentials.storedAccessToken;
 
-  const { id: configId, phoneNumberId, accessToken, storedAccessToken } =
-    creds.credentials;
-
-  // Self-heal legacy CBC ciphertexts. Fire-and-forget; idempotent.
-  if (isLegacyFormat(storedAccessToken)) {
-    void supabaseAdmin()
-      .from('whatsapp_config')
-      .update({ access_token: encrypt(accessToken) })
-      .eq('id', configId)
-      .then(({ error }: { error: { message: string } | null }) => {
-        if (error) {
-          console.warn(
-            '[send-message] access_token GCM upgrade failed:',
-            error.message
-          );
-        }
-      });
+    // Self-heal legacy CBC ciphertexts. Fire-and-forget; idempotent.
+    if (isLegacyFormat(storedAccessToken)) {
+      void supabaseAdmin()
+        .from('whatsapp_config')
+        .update({ access_token: encrypt(accessToken) })
+        .eq('id', configId)
+        .then(({ error }: { error: { message: string } | null }) => {
+          if (error) {
+            console.warn(
+              '[send-message] access_token GCM upgrade failed:',
+              error.message
+            );
+          }
+        });
+    }
+  } else {
+    phoneNumberId = 'mock-phone-number';
+    accessToken = 'mock';
   }
 
   // Resolve the reply target to its Meta message_id. The parent must
@@ -398,7 +416,7 @@ export async function sendMessageToConversation(
       });
       return result.messageId;
     }
-    const result = await sendTextMessage({
+    const result = await provider.sendText({
       phoneNumberId,
       accessToken,
       to: phone,

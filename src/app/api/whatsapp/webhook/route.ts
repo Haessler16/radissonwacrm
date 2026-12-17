@@ -327,7 +327,7 @@ function metaTimestampToIso(timestamp: string): string | null {
   return Number.isFinite(seconds) ? new Date(seconds * 1000).toISOString() : null
 }
 
-async function processWebhook(
+export async function processWebhook(
   body: { entry?: WhatsAppWebhookEntry[] },
   signer: WebhookSigner
 ) {
