@@ -7,16 +7,25 @@ import { createClient } from "@/lib/supabase/client";
 import {
   CONVERSATION_SELECT,
   normalizeConversation,
+  withHotelDefaults,
 } from "@/lib/inbox/conversations";
-import type { Conversation, Message, Contact, ConversationStatus } from "@/types";
+import type { Conversation, Message, Contact } from "@/types";
 import { useRealtime } from "@/hooks/use-realtime";
+import { useAuth } from "@/hooks/use-auth";
+import { useConversationNotes } from "@/hooks/use-conversation-notes";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { parseInboxFilter } from "@/lib/inbox/inbox-filters";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactSidebar } from "@/components/inbox/contact-sidebar";
 import { NewConversationDialog } from "@/components/inbox/new-conversation-dialog";
 import { toast } from "sonner";
-import { WifiOff } from "lucide-react";
+import { WifiOff, FlaskConical } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
   applyMessageUpdate,
@@ -47,6 +56,8 @@ export default function InboxPage() {
 
 function InboxPageInner() {
   const t = useTranslations("Inbox.page");
+  const tHotel = useTranslations("InboxHotel");
+  const { user, can } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   /**
@@ -61,9 +72,24 @@ function InboxPageInner() {
     useState<Conversation | null>(null);
   const [activeContact, setActiveContact] = useState<Contact | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [mockProvider, setMockProvider] = useState(false);
   const [whatsappConnected, setWhatsappConnected] = useState<boolean | null>(
     null
   );
+  const {
+    notes,
+    loading: notesLoading,
+    adding: notesAdding,
+    addNote,
+  } = useConversationNotes(activeConversation?.id ?? null);
+  const lastLocalUpdateRef = useRef<{ id: string; at: number } | null>(null);
+  const canAddNote = activeConversation
+    ? can("conversation.reply", {
+        department: activeConversation.department ?? "reception",
+        assignedToCaller: activeConversation.assigned_agent_id === user?.id,
+      })
+    : false;
   /**
    * Bumped whenever we want children (ConversationList, MessageThread)
    * to refetch from the DB — used as a safety net against missed
@@ -242,6 +268,23 @@ function InboxPageInner() {
     checkConnection();
   }, []);
 
+  // Show the test-environment banner only when the dev mock endpoint
+  // answers (it 404s in production and when the provider is not mock).
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/dev/mock/status")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.simulated === true) setMockProvider(true);
+      })
+      .catch(() => {
+        // No mock in this environment — keep the banner hidden.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Handle realtime message events
   const handleMessageEvent = useCallback(
     (event: { eventType: string; new: Message; old: Partial<Message> }) => {
@@ -304,7 +347,7 @@ function InboxPageInner() {
       new: Conversation;
       old: Partial<Conversation>;
     }) => {
-      const conv = event.new;
+      const conv = withHotelDefaults(event.new);
 
       if (event.eventType === "INSERT") {
         // Prepend immediately for snappy UX so the new conv shows in the
@@ -348,15 +391,34 @@ function InboxPageInner() {
           hydrateConversation(conv.id);
         }
 
-        // Update active conversation if it changed
+        // Update active conversation if it changed. Warn the user when
+        // someone else changed routing/status while the thread was open.
         if (activeConversation && conv.id === activeConversation.id) {
+          const changed = (
+            [
+              "assigned_agent_id",
+              "department",
+              "hotel_status",
+              "priority",
+              "category",
+            ] as const
+          ).some(
+            (key) =>
+              (activeConversation[key] ?? null) !== (conv[key] ?? null),
+          );
+          const recentSelf =
+            lastLocalUpdateRef.current?.id === conv.id &&
+            Date.now() - lastLocalUpdateRef.current.at < 4000;
+          if (changed && !recentSelf) {
+            toast.info(tHotel("thread.teamUpdated"));
+          }
           setActiveConversation((prev) =>
-            prev ? { ...prev, ...conv } : prev
+            prev ? { ...prev, ...conv } : prev,
           );
         }
       }
     },
-    [activeConversation, hydrateConversation]
+    [activeConversation, hydrateConversation, tHotel]
   );
 
   // Subscribe to realtime. The `isConnected` flag below feeds the
@@ -475,6 +537,7 @@ function InboxPageInner() {
       // when conversationId changes — so messages would stay empty until
       // the user navigated away and back. Bail out early instead.
       if (activeConversation?.id === conv.id) return;
+      setDetailsOpen(false);
       setActiveConversation(conv);
       setActiveContact(conv.contact ?? null);
       setMessages([]);
@@ -545,6 +608,7 @@ function InboxPageInner() {
   // back. Also clears the ?c= param so a refresh lands on the list
   // instead of re-opening the thread the user just backed out of.
   const handleCloseConversation = useCallback(() => {
+    setDetailsOpen(false);
     setActiveConversation(null);
     setActiveContact(null);
     setMessages([]);
@@ -580,36 +644,21 @@ function InboxPageInner() {
     []
   );
 
-  const handleStatusChange = useCallback(
-    (conversationId: string, status: ConversationStatus) => {
-      setConversations((prev) =>
-        prev.map((c) => (c.id === conversationId ? { ...c, status } : c))
-      );
-      if (activeConversation?.id === conversationId) {
-        setActiveConversation((prev) => (prev ? { ...prev, status } : prev));
-      }
-    },
-    [activeConversation]
-  );
-
-  const handleAssignChange = useCallback(
-    (conversationId: string, assignedAgentId: string | null) => {
+  const handleConversationUpdate = useCallback(
+    (conversationId: string, patch: Partial<Conversation>) => {
+      lastLocalUpdateRef.current = { id: conversationId, at: Date.now() };
       setConversations((prev) =>
         prev.map((c) =>
-          c.id === conversationId
-            ? { ...c, assigned_agent_id: assignedAgentId ?? undefined }
-            : c
-        )
+          c.id === conversationId ? { ...c, ...patch } : c,
+        ),
       );
       if (activeConversation?.id === conversationId) {
         setActiveConversation((prev) =>
-          prev
-            ? { ...prev, assigned_agent_id: assignedAgentId ?? undefined }
-            : prev
+          prev ? { ...prev, ...patch } : prev,
         );
       }
     },
-    [activeConversation]
+    [activeConversation?.id],
   );
 
   // On mobile (<lg) we show a SINGLE pane — either the list or the
@@ -621,6 +670,17 @@ function InboxPageInner() {
 
   return (
     <div className="-m-4 flex h-[calc(100vh-3.5rem)] flex-col overflow-hidden sm:-m-6">
+      {/* Mock provider indicator — only rendered when /api/dev/mock/status
+          confirms a non-production simulated environment. */}
+      {mockProvider && (
+        <div className="flex shrink-0 items-center justify-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5">
+          <FlaskConical className="h-3.5 w-3.5 text-amber-400" />
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-400">
+            {tHotel("mockBanner")}
+          </p>
+        </div>
+      )}
+
       {/* WhatsApp connection banner — in the flex column, not absolute,
           so it pushes the panels down instead of overlapping them. */}
       {whatsappConnected === false && (
@@ -677,8 +737,13 @@ function InboxPageInner() {
             onOlderMessagesLoaded={handleOlderMessagesLoaded}
             onNewMessage={handleNewMessage}
             onUpdateMessage={handleUpdateMessage}
-            onStatusChange={handleStatusChange}
-            onAssignChange={handleAssignChange}
+            onConversationUpdate={handleConversationUpdate}
+            notes={notes}
+            notesLoading={notesLoading}
+            notesAdding={notesAdding}
+            canAddNote={canAddNote}
+            onAddNote={addNote}
+            onOpenDetails={() => setDetailsOpen(true)}
             onBack={handleCloseConversation}
             resyncToken={resyncToken}
             onRefresh={handleManualRefresh}
@@ -693,10 +758,41 @@ function InboxPageInner() {
             toggle — which is itself desktop-only — never affects it. */}
         {contactPanelOpen && panelFits && (
           <div className="hidden lg:block">
-            <ContactSidebar contact={activeContact} />
+            <ContactSidebar
+              contact={activeContact}
+              conversation={activeConversation}
+              notes={notes}
+              notesLoading={notesLoading}
+              notesAdding={notesAdding}
+              canAddNote={canAddNote}
+              onAddNote={addNote}
+            />
           </div>
         )}
       </div>
+
+      {/* Tablet/mobile details drawer */}
+      <Sheet open={detailsOpen && hasActiveConv} onOpenChange={setDetailsOpen}>
+        <SheetContent
+          side="right"
+          className="w-full max-w-sm p-0 sm:max-w-md"
+        >
+          <SheetHeader className="sr-only">
+            <SheetTitle>{tHotel("sidebar.title")}</SheetTitle>
+          </SheetHeader>
+          <div className="h-full pt-0">
+            <ContactSidebar
+              contact={activeContact}
+              conversation={activeConversation}
+              notes={notes}
+              notesLoading={notesLoading}
+              notesAdding={notesAdding}
+              canAddNote={canAddNote}
+              onAddNote={addNote}
+            />
+          </div>
+        </SheetContent>
+      </Sheet>
 
       <NewConversationDialog
         open={newConversationOpen}

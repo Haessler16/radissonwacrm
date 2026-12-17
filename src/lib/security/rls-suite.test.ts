@@ -349,6 +349,7 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
       'hotel_audit_events',
       'whatsapp_config',
       'messages',
+      'conversation_notes',
     ]
 
     it.each(scopedTables)('reads 0 rows of %s that belong to account B', async (table) => {
@@ -918,6 +919,252 @@ describe.skipIf(!RUN)('RLS suite — two accounts (SEC-12)', () => {
         body: { p_token_hash: 'hash-expired' },
       })
       expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+  })
+
+  // ------------------------------------------------------------
+  // 5. Hotel Inbox operations (migration 076)
+  // ------------------------------------------------------------
+
+  describe('inbox RPCs — assignment, status, priority, notes and transfer', () => {
+    it('receptionist cannot assign a free conversation', async () => {
+      const res = await api('/rest/v1/rpc/assign_conversation', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_assigned_agent_id: ids.receptionA,
+        },
+      })
+      expect(res.status).toBeGreaterThanOrEqual(400)
+    })
+
+    it('admin assigns a conversation and writes an audit row', async () => {
+      const res = await api('/rest/v1/rpc/assign_conversation', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_assigned_agent_id: ids.receptionA,
+        },
+      })
+      expect(res.status).toBeLessThan(400)
+      expect((res.data as { assigned_agent_id: string }).assigned_agent_id).toBe(ids.receptionA)
+
+      const conv = await api(
+        `/rest/v1/conversations?select=assigned_agent_id&id=eq.${convReceptionA}`,
+        { token: SERVICE },
+      )
+      expect(rows(conv)[0]?.assigned_agent_id).toBe(ids.receptionA)
+
+      const audit = await api(
+        `/rest/v1/hotel_audit_events?select=action&entity_id=eq.${convReceptionA}&action=eq.conversation.assigned`,
+        { token: SERVICE },
+      )
+      expect(rows(audit).length).toBeGreaterThanOrEqual(1)
+    })
+
+    it('rejects a stale expected_updated_at and accepts a fresh priority change', async () => {
+      const stale = await api('/rest/v1/rpc/set_conversation_priority', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_priority: 'high',
+          p_expected_updated_at: '2000-01-01T00:00:00Z',
+        },
+      })
+      expect(stale.status).toBeGreaterThanOrEqual(400)
+
+      const fresh = await api('/rest/v1/rpc/set_conversation_priority', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_priority: 'high',
+        },
+      })
+      expect(fresh.status).toBeLessThan(400)
+      expect((fresh.data as { priority: string }).priority).toBe('high')
+    })
+
+    it('internal notes are insert-only and never create a WhatsApp message', async () => {
+      const created = await api('/rest/v1/rpc/add_conversation_note', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_note_text: 'Aguardando retorno da governança',
+        },
+      })
+      expect(created.status).toBeLessThan(400)
+      expect((created.data as { note_text: string }).note_text).toBe(
+        'Aguardando retorno da governança',
+      )
+
+      const viewerNote = await api('/rest/v1/rpc/add_conversation_note', {
+        token: tokens.viewerA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_note_text: 'viewer note',
+        },
+      })
+      expect(viewerNote.status).toBeGreaterThanOrEqual(400)
+
+      const crossAccount = await api('/rest/v1/rpc/add_conversation_note', {
+        token: tokens.ownerB,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_note_text: 'cross-account note',
+        },
+      })
+      expect(crossAccount.status).toBeGreaterThanOrEqual(400)
+
+      const notesA = await api(
+        `/rest/v1/conversation_notes?select=note_text&conversation_id=eq.${convReceptionA}`,
+        { token: tokens.receptionA },
+      )
+      expect(rows(notesA).some((n) => n.note_text === 'Aguardando retorno da governança')).toBe(true)
+
+      const notesB = await api('/rest/v1/conversation_notes?select=id', {
+        token: tokens.ownerB,
+      })
+      expect(rows(notesB)).toHaveLength(0)
+
+      const messagesAfter = await api(
+        `/rest/v1/messages?select=id&content_text=eq.${encodeURIComponent('Aguardando retorno da governança')}`,
+        { token: SERVICE },
+      )
+      expect(rows(messagesAfter)).toHaveLength(0)
+    })
+
+    it('resolves with a reason and reopens while keeping the history', async () => {
+      const resolved = await api('/rest/v1/rpc/set_conversation_status', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_hotel_status: 'resolved',
+          p_resolution_reason: 'Hóspede atendido',
+        },
+      })
+      expect(resolved.status).toBeLessThan(400)
+      expect((resolved.data as { hotel_status: string }).hotel_status).toBe('resolved')
+
+      const afterResolve = await api(
+        `/rest/v1/conversations?select=hotel_status,status,resolved_by,resolution_reason&id=eq.${convReceptionA}`,
+        { token: SERVICE },
+      )
+      expect(rows(afterResolve)[0]?.hotel_status).toBe('resolved')
+      expect(rows(afterResolve)[0]?.status).toBe('closed')
+      expect(rows(afterResolve)[0]?.resolved_by).toBe(ids.receptionA)
+      expect(rows(afterResolve)[0]?.resolution_reason).toBe('Hóspede atendido')
+
+      const viewerResolve = await api('/rest/v1/rpc/set_conversation_status', {
+        token: tokens.viewerA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_hotel_status: 'resolved',
+          p_resolution_reason: 'viewer',
+        },
+      })
+      expect(viewerResolve.status).toBeGreaterThanOrEqual(400)
+
+      const reopened = await api('/rest/v1/rpc/set_conversation_status', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_hotel_status: 'in_progress',
+        },
+      })
+      expect(reopened.status).toBeLessThan(400)
+      expect((reopened.data as { hotel_status: string }).hotel_status).toBe('in_progress')
+
+      const afterReopen = await api(
+        `/rest/v1/conversations?select=hotel_status,reopened_by,resolution_reason&id=eq.${convReceptionA}`,
+        { token: SERVICE },
+      )
+      expect(rows(afterReopen)[0]?.hotel_status).toBe('in_progress')
+      expect(rows(afterReopen)[0]?.reopened_by).toBe(ids.receptionA)
+      expect(rows(afterReopen)[0]?.resolution_reason).toBe('Hóspede atendido')
+    })
+
+    it('transfers atomically, audits the department change and updates read scope', async () => {
+      const denied = await api('/rest/v1/rpc/transfer_conversation', {
+        token: tokens.receptionA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_department: 'events',
+          p_category: 'events',
+        },
+      })
+      expect(denied.status).toBeGreaterThanOrEqual(400)
+
+      const moved = await api('/rest/v1/rpc/transfer_conversation', {
+        token: tokens.ownerA,
+        method: 'POST',
+        body: {
+          p_conversation_id: convEventsA,
+          p_department: 'reception',
+          p_assigned_agent_id: ids.receptionA,
+          p_category: 'reservations',
+          p_priority: 'urgent',
+          p_note: 'Transferido para a recepção',
+        },
+      })
+      expect(moved.status).toBeLessThan(400)
+      expect((moved.data as { department: string }).department).toBe('reception')
+
+      const conv = await api(
+        `/rest/v1/conversations?select=department,assigned_agent_id,category,priority&id=eq.${convEventsA}`,
+        { token: SERVICE },
+      )
+      expect(rows(conv)[0]?.department).toBe('reception')
+      expect(rows(conv)[0]?.assigned_agent_id).toBe(ids.receptionA)
+      expect(rows(conv)[0]?.category).toBe('reservations')
+      expect(rows(conv)[0]?.priority).toBe('urgent')
+
+      const audit = await api(
+        `/rest/v1/hotel_audit_events?select=action&entity_id=eq.${convEventsA}`,
+        { token: SERVICE },
+      )
+      const actions = rows(audit).map((r) => r.action)
+      expect(actions).toContain('conversation.transferred')
+      expect(actions).toContain('conversation.department_changed')
+      expect(actions).toContain('conversation.note_created')
+
+      const eventsView = await api('/rest/v1/conversations?select=id', {
+        token: tokens.eventsA,
+      })
+      expect(rows(eventsView)).toHaveLength(0)
+    })
+
+    it('account B cannot call inbox RPCs on account A conversations', async () => {
+      const assign = await api('/rest/v1/rpc/assign_conversation', {
+        token: tokens.ownerB,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_assigned_agent_id: ids.ownerB,
+        },
+      })
+      expect(assign.status).toBeGreaterThanOrEqual(400)
+
+      const status = await api('/rest/v1/rpc/set_conversation_status', {
+        token: tokens.ownerB,
+        method: 'POST',
+        body: {
+          p_conversation_id: convReceptionA,
+          p_hotel_status: 'resolved',
+          p_resolution_reason: 'cross-account',
+        },
+      })
+      expect(status.status).toBeGreaterThanOrEqual(400)
     })
   })
 })

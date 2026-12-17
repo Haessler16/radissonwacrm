@@ -1,161 +1,154 @@
-# Estado da implementação — Ficha 02
+# Estado da implementação — Fichas 02 e 03
 
-**Data:** 2026-12-14
-**Branch:** `dev` (sem commit, sem push)
-**Verificação:** `tsc --noEmit`, `eslint`, `vitest run` e `next build` foram
-executados; as migrações rodaram em base local limpa (`supabase db reset`).
+**Data:** 2026-12-17
+**Branch:** `dev` (sem commit, sem push, sem deploy)
+**Verificação:** `npm run lint` (0 erros), `npm run typecheck`, `npm test`
+(189 ficheiros / 2105 testes passaram, 55 saltados), `next build` com as
+variáveis dummy da CI, `npx supabase db reset --local` (76/76 migrações),
+`npm run test:rls:sql` (todas as asserções verdes) e `npm run test:rls`
+(55/55) passaram.
 
-## 1. Critérios de aceitação
+## 1. Ficha 03 — critérios de aceitação
 
 | # | Critério | Estado |
 |---|---|---|
-| 1 | Arquitetura documentada | ✅ `architecture.md` |
-| 2 | Cinco papéis definidos | ✅ TS + `profiles.hotel_role` |
-| 3 | Permissões implementadas e testadas | ✅ RLS + 56 testes de domínio; rotas antigas ainda com `requireRole` |
-| 4 | Eventos com escopo limitado | ✅ provado no banco (lê 1 de 2 conversas, 0 de auditoria) |
-| 5 | Categorias hoteleiras | ✅ 15 categorias + CHECK |
-| 6 | Estados mapeados | ✅ `hotel_status` + trigger nos dois sentidos |
-| 7 | Conhecimento com metadados e estados | ✅ colunas, RLS, filtro no RAG |
-| 8 | Abstração de WhatsApp funcional | ✅ contrato, mock, wrapper Meta |
-| 9 | Mock funciona localmente | ✅ testado; **não** ligado ao inbox (falta rota de dev) |
-| 10 | Meta isolado, sem número real | ✅ nenhum número configurado |
-| 11 | RLS atualizada e testada | ✅ suíte `npm run test:rls`, 30 testes, duas execuções verdes (ver `rls-testing.md`) |
-| 12 | Eventos de auditoria | ⚠️ tabela, RLS e construtor prontos; call sites pendentes |
-| 13 | Navegação adaptada | ✅ menu pt-BR por permissão; telas de conhecimento e documentos em modo fundação |
-| 14 | Documentos de arquitetura atualizados | ✅ este diretório |
-| 15 | Migrações aplicam em base limpa | ✅ 074/074 aplicadas em `db reset` |
-| 16 | Lint, typecheck e testes | ✅ (ver §5) |
-| 17 | Sem vulnerabilidade crítica nova | ✅ nenhuma aberta; pendências em §6 |
+| 1 | Inbox existente conserva funcionalidades | ✅ componentes e fluxos reutilizados |
+| 2 | Interface adaptada ao domínio hoteleiro | ⚠️ implementada/compilada; sem inspeção visual/browser nesta ficha |
+| 3 | Filtros refletem estados e departamentos reais | ✅ testes de domínio |
+| 4 | Atribuir e transferir conversa | ✅ rotas + RPC + UI |
+| 5 | Resolver e reabrir | ✅ motivo, ator, data e auditoria |
+| 6 | Notas internas não enviadas ao hóspede | ✅ tabela separada + teste RLS/RPC |
+| 7 | Mock Provider funciona desde o Inbox | ✅ envio simulado + banner + badge |
+| 8 | Simular mensagens entrantes localmente | ✅ `POST /api/dev/mock/inbound` |
+| 9 | Sem via para ativar Mock em produção | ✅ construtor + fábrica + rotas 404 |
+| 10 | Ações críticas respeitam capacidades/âmbito | ✅ `requireCapability` + `hasCapability` + RPC |
+| 11 | Eventos importantes auditados | ✅ `hotel_audit_events` nas RPC |
+| 12 | Realtime mantém utilizadores sincronizados | ✅ canais existentes + `conversation_notes`; conflito 409 |
+| 13 | Interface desktop, tablet e móvel | ⚠️ implementada sobre o layout existente; não testada em browser |
+| 14 | Testes relevantes passam | ✅ lint, typecheck, 2105 testes, build, SQL RLS e suíte RLS 55/55 |
+| 15 | Documentação reflete o resultado real | ✅ este ficheiro + `ficha-03-inbox-implementation.md` |
 
-## 2. Arquivos criados
+## 2. Ficha 03 — arquivos principais
 
-**Domínio**
-- `src/lib/hotel/types.ts`
-- `src/lib/hotel/capabilities.ts`
-- `src/lib/hotel/departments.ts`
-- `src/lib/hotel/categories.ts`
-- `src/lib/hotel/conversations.ts`
-- `src/lib/hotel/knowledge.ts`
-- `src/lib/hotel/documents.ts`
-- `src/lib/hotel/audit.ts`
-- `src/lib/hotel/navigation.ts`
+**Novos**
+- `supabase/migrations/076_hotel_inbox_operations.sql`
+- `src/lib/inbox/server.ts`
+- `src/app/api/inbox/conversations/[id]/{assign,transfer,status,priority,notes}/route.ts`
+- `src/app/api/dev/mock/status/route.ts`
+- `src/hooks/use-conversation-notes.ts`
+- `src/components/inbox/{hotel-badges,conversation-notes,transfer-dialog,resolve-dialog}.tsx`
+- `src/app/api/dev/mock/inbound/route.test.ts`
+- `src/lib/whatsapp/mock-send.test.ts`
+- `docs/radisson/ficha-03-inbox-audit.md`
+- `docs/radisson/ficha-03-inbox-implementation.md`
 
-**Autorização**
-- `src/lib/auth/capabilities.ts`
+**Modificados**
+- Migração nova 076; nenhuma migração histórica alterada.
+- `src/types/index.ts`, `src/lib/hotel/{types,audit,conversations}.ts`,
+  `src/lib/inbox/{conversations,inbox-filters}.ts`.
+- `src/app/(dashboard)/inbox/page.tsx`,
+  `src/components/inbox/{conversation-list,message-thread,contact-sidebar,message-composer,message-bubble}.tsx`.
+- `src/lib/whatsapp/send-message.ts`,
+  `src/app/api/whatsapp/{send,react}/route.ts`,
+  `src/app/api/dev/mock/inbound/route.ts`.
+- `messages/{pt,en,es,ko}.json` (namespace `InboxHotel`).
+- `supabase/ci/hotel-rls-checks.sql`, `src/lib/security/rls-suite.test.ts`,
+  `src/lib/inbox/inbox-filters.test.ts`, `src/lib/hotel/conversations.test.ts`.
 
-**Provider**
-- `src/lib/whatsapp/providers/types.ts`
-- `src/lib/whatsapp/providers/normalize.ts`
-- `src/lib/whatsapp/providers/mock-provider.ts`
-- `src/lib/whatsapp/providers/meta-provider.ts`
-- `src/lib/whatsapp/providers/index.ts`
+## 3. Ficha 02 — estado anterior (mantido)
 
-**Telas**
-- `src/app/(dashboard)/knowledge/page.tsx`
-- `src/app/(dashboard)/documents/page.tsx`
-
-**Migrações**
-- `supabase/migrations/072_hotel_domain_foundation.sql`
-- `supabase/migrations/073_hotel_documents.sql`
-- `supabase/migrations/074_redeem_invitation_hotel_tables.sql`
-
-**Testes**
-- `supabase/ci/hotel-rls-checks.sql` + `npm run test:rls:sql` (SQL direto no Postgres local)
-- `src/lib/security/rls-suite.test.ts` + `scripts/rls-suite.mjs` (integração, fora do `npm test`)
-- `src/lib/hotel/capabilities.test.ts`
-- `src/lib/hotel/conversations.test.ts`
-- `src/lib/hotel/knowledge-documents.test.ts`
-- `src/lib/hotel/audit.test.ts`
-- `src/lib/whatsapp/providers/providers.test.ts`
-
-**Documentação**
-- `docs/radisson/{architecture,hotel-domain,roles-and-permissions,whatsapp-provider,knowledge-base,storage-and-documents,audit-events,rls-testing,implementation-status}.md`
-
-## 3. Arquivos modificados
-
-- `src/hooks/use-auth.tsx` — lê `hotel_role`/`departments` (com fallback se a
-  migração não estiver aplicada) e expõe `can()`.
-- `src/components/layout/sidebar.tsx` — menu das cinco seções, chip do papel
-  hoteleiro, itens de CRM removidos do menu.
-- `src/proxy.ts` — `/knowledge` e `/documents` na lista de rotas protegidas.
-- `messages/{pt,en,es,ko}.json` — rótulos do menu e papéis; título do produto.
-- `src/lib/ai/knowledge.ts` não mudou: as RPCs mantêm os nomes dos parâmetros,
-  e `p_audience` tem default.
+A fundação da Ficha 02 continua válida: `role_capabilities` + `has_capability`,
+`profiles.hotel_role/departments`, `has_capability`, `my_capabilities`,
+`effective_capabilities`, `conversations.department/category/hotel_status` +
+trigger, metadados de conhecimento/RAG, `hotel_documents`, `hotel_audit_events`,
+bucket privado `hotel-documents`, provider WhatsApp abstrato e Mock Provider.
+As telas de conhecimento e documentos continuam em modo fundação.
 
 ## 4. Migrações
 
 | Arquivo | Conteúdo | Reversível |
 |---|---|---|
-| 072 | `role_capabilities` + seed, `has_capability`, `my_capabilities`, `effective_capabilities`; `profiles.hotel_role/departments`; `conversations.department/category/hotel_status` + trigger; RLS de conversas, mensagens, reações e notas; metadados de conhecimento + RLS + filtro no RAG; `hotel_audit_events` | Sim (drop) |
-| 073 | `hotel_documents`, `document_access_log`, bucket privado `hotel-documents` e políticas | Sim |
-| 074 | `redeem_invitation` recriada para checar as tabelas novas antes de apagar a conta antiga | Sim (recriar a de 047) |
+| 072 | `role_capabilities` + seed, `has_capability`; colunas hoteleiras; RLS; `hotel_audit_events` | Sim |
+| 073 | `hotel_documents`, `document_access_log`, bucket privado | Sim |
+| 074 | `redeem_invitation` com tabelas hoteleiras | Sim |
+| 075 | `hotel_documents.guest_personal` restrito à supervisão de conta | Sim |
+| 076 | Prioridade, resolução/reabertura, `conversation_notes`, RPCs atómicas do Inbox, auditoria, Realtime e `redeem_invitation` atualizada | Sim (rollback no cabeçalho da migração) |
 
-## 5. Prova no banco local
+## 5. Testes executados (offline / build)
 
-`supabase db reset` aplicou 74/74 migrações. Roteiro com 5 usuários fictícios e
-duas contas, agora versionado em `supabase/ci/hotel-rls-checks.sql` e
-executável com `npm run test:rls:sql` (roda em transação e termina em
-`ROLLBACK`, sem deixar linhas). Verificado em 2026-12-14, três execuções
-seguidas sobre `db reset` limpo, 49 asserções verdes e zero resíduos em
-`auth.users`, `accounts` e `conversations`:
+- `npm run lint` — 0 erros; restam avisos pré-existentes do repositório.
+- `npm run typecheck` — passou.
+- `npm test` — 189 ficheiros, 2105 testes passaram, 55 saltados.
+- `npm run build` com env dummy da CI — passou (59 páginas geradas; rotas
+  `/api/inbox/conversations/[id]/*` e `/api/dev/mock/*` incluídas).
 
-| Verificação | Resultado |
-|---|---|
-| `role_capabilities` por papel | 20 em cada um dos 5 papéis |
-| Eventos vê conversas | 1 (só `events`) |
-| Eventos supervisiona `events` / `reception` | verdadeiro / falso |
-| Eventos `settings.manage`, `team.manage` | falso, falso |
-| Eventos vê documentos / auditoria | 1 (de eventos) / 0 |
-| Recepcionista vê conversas / documentos | 1 (recepção) / 1 |
-| Recepcionista `conversation.supervise` | falso |
-| Recepcionista atribui conversa livre / própria | falso / verdadeiro |
-| Consulta vê conversas / documentos / auditoria | 2 / 0 / 0 |
-| Consulta `conversation.reply` | falso |
-| Conta B lê conversa da conta A | 0 |
-| Consulta insere mensagem | RLS recusa |
-| Recepcionista muda o próprio `hotel_role` | `insufficient_privilege` |
-| `status='closed'` → `hotel_status` | `resolved` |
-| `hotel_status='waiting_guest'` → `status` | `pending` |
-| RAG como hóspede (`audience=guest`) | 1 trecho: só o aprovado; rascunho excluído |
-| RAG como `staff`, sessão de Consulta | 1: conteúdo interno fica fora |
+Testes novos:
+- filtros hoteleiros e prioridade/transições de estado;
+- envio mock em texto, mídia e template sem chamar Meta, com `simulated: true`;
+- rejeição das rotas mock em produção e com provider Meta;
+- envio mock, idempotência e normalização de entrada já cobertos em
+  `providers.test.ts`.
 
-## 6. Pendências e decisões
+## 6. Verificação local (migração 076 e RLS)
 
-**Pendências técnicas (documentadas, não escondidas)**
+Executado em 2026-12-17:
 
-0. A suíte de RLS cobre tabelas e as RPCs de conhecimento/capacidade; não cobre Storage, RPCs de conta/convite nem cada Route Handler, e não roda em CI. Ver `rls-testing.md` §4.
-1. Rotas antigas ainda usam `requireRole(min)`; a troca por
-   `requireCapability` é a etapa 4.5 do ADR-001. A RLS já é por capacidade.
-2. O webhook e os três caminhos de envio ainda chamam `meta-api.ts`
-   diretamente (etapas 2.4/2.5). Falta a rota de desenvolvimento
-   `/api/dev/mock/inbound`.
-3. Nenhum call site grava `hotel_audit_events` ainda.
-4. Não há endpoint de transferência, fila, SLA nem resolução com motivo
-   (Fase 3).
-5. As telas de conhecimento e documentos são de fundação: mostram regras e
-   vocabulário, não fazem upload nem aprovação.
+- `npx supabase db reset --local` — 76/76 migrações aplicadas em base limpa.
+- `npm run test:rls:sql` — passou; asserções antigas + novas de atribuição,
+  prioridade, concorrência `40001`, notas internas, resolução/reapertura,
+  transferência, auditoria, isolamento por papel e por conta; terminou com
+  `ROLLBACK` e 9 linhas revertidas.
+- `npm run test:rls` — 55/55 testes passaram contra Postgres/PostgREST local.
 
-**Decisões que precisam do Radisson**
+A primeira execução detetou que `set_conversation_status` respondia 200 a um
+viewer quando o estado já era `resolved` (o no-op precedia a capacidade).
+Corrigido na migração 076 (capacidade antes do no-op); base recriada e ambas
+as suítes verdes de novo.
 
-- Confirmar o mapa de papéis legados (`owner`/`admin` → `admin`) — adotado
-  como comportamento seguro, mas é uma decisão de produto.
-- Âmbito padrão de `conversations.department` para conversas antigas
-  (`reception`).
-- Se Eventos pode ler conversa de recepção já encerrada (hoje: não).
-- SLA por departamento (B-09), política de retenção de documento (B-06) e
-  textos oficiais (B-07).
+## 7. Decisões e limitações conhecidas
 
-## 7. Comandos
+- **Atribuição pelo recepcionista:** a matriz da Ficha 02 concede
+  `conversation.assign = assigned`; por isso o recepcionista não atribui uma
+  conversa livre. Admin, Supervisor e Eventos (no seu departamento) podem
+  fazê-lo. Se o Radisson quiser que o recepcionista assuma a fila livre, é
+  necessário alterar a matriz (TS + SQL).
+- **Notas internas:** são por conversa (`conversation_notes`), nunca passam
+  pelo envio de WhatsApp e não têm UPDATE/DELETE direto.
+- **Concorrência:** atualização condicional por `expected_updated_at` +
+  aviso/recarga (409); sem bloqueio exclusivo.
+- **SLA:** não implementado; não foram inventados prazos. Ficam disponíveis
+  timestamps para a próxima ficha.
+- **Mock:** dupla proteção de produção; a UI mostra banner e badge `TESTE`.
+  Em modo mock não há chamada a Meta para envio nem reação.
+- **UI:** não houve capturas nem teste de browser/E2E nesta ficha; a
+  responsividade foi construída sobre o layout existente e validada por
+  build/typecheck.
+
+## 8. Pendências para próximas fichas
+
+1. Confirmar com o Radisson a regra de atribuição da fila livre pelo
+   recepcionista (matriz `conversation.assign`).
+2. Definir regras de SLA por departamento e implementar o motor com os
+   timestamps já disponíveis.
+3. Chatbot autónomo/RAG, upload completo de documentos, dashboard analítico,
+   integração Letsbook, MCP e número real do hotel continuam fora do alcance.
+4. Migrar rotas antigas fora do Inbox de `requireRole` para
+   `requireCapability` numa etapa própria.
+5. Testes de browser/E2E de responsividade e acessibilidade quando houver
+   stack local + browser disponíveis.
+
+## 9. Comandos
 
 ```bash
-npm run typecheck
 npm run lint
+npm run typecheck
 npm test
-npm run test:rls   # requer stack local
+npm run test:rls      # requer stack local
+npm run test:rls:sql  # requer base local limpa com 076 aplicada
 NEXT_PUBLIC_SUPABASE_URL=https://ci.example.supabase.co \
 NEXT_PUBLIC_SUPABASE_ANON_KEY=ci-dummy-anon-key \
 ENCRYPTION_KEY=0000000000000000000000000000000000000000000000000000000000000000 \
 META_APP_SECRET=ci-dummy-meta-secret \
-npx next build
+npm run build
 npx supabase start -x studio && npx supabase db reset --local
 ```

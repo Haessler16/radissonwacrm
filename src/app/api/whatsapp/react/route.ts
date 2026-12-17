@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { loadMetaCredentials } from '@/lib/whatsapp/credentials';
 import { requireCapability, toErrorResponse } from '@/lib/auth/account';
 import { sendReactionMessage } from '@/lib/whatsapp/meta-api';
+import { getWhatsAppProvider } from '@/lib/whatsapp/providers';
 import { resolveContactSendTarget } from '@/lib/whatsapp/wa-identity';
 import {
   checkRateLimit,
@@ -98,33 +99,37 @@ export async function POST(request: Request) {
       );
     }
 
-    // WhatsApp credential. Account-scoped post-multi-user.
-    const creds = await loadMetaCredentials(accountId);
-    if (!creds.ok) {
-      return NextResponse.json(
-        { error: t('common.whatsappNotConfiguredDot') },
-        { status: 400 },
-      );
-    }
+    // Mock mode mirrors the reaction locally without calling Meta.
+    const provider = getWhatsAppProvider();
+    if (provider.kind !== 'mock') {
+      // WhatsApp credential. Account-scoped post-multi-user.
+      const creds = await loadMetaCredentials(accountId);
+      if (!creds.ok) {
+        return NextResponse.json(
+          { error: t('common.whatsappNotConfiguredDot') },
+          { status: 400 },
+        );
+      }
 
-    const { phoneNumberId, accessToken } = creds.credentials;
+      const { phoneNumberId, accessToken } = creds.credentials;
 
-    try {
-      await sendReactionMessage({
-        phoneNumberId,
-        accessToken,
-        to: sendTarget.target,
-        targetMessageId: targetMessage.message_id,
-        emoji,
-      });
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : t('react.unknownMetaError');
-      console.error('[whatsapp/react] Meta send failed:', message);
-      return NextResponse.json(
-        { error: t('react.metaError', { message }) },
-        { status: 502 },
-      );
+      try {
+        await sendReactionMessage({
+          phoneNumberId,
+          accessToken,
+          to: sendTarget.target,
+          targetMessageId: targetMessage.message_id,
+          emoji,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : t('react.unknownMetaError');
+        console.error('[whatsapp/react] Meta send failed:', message);
+        return NextResponse.json(
+          { error: t('react.metaError', { message }) },
+          { status: 502 },
+        );
+      }
     }
 
     // Mirror into DB. Empty emoji = removal.

@@ -1,6 +1,12 @@
 import type { AccountRole } from "@/lib/auth/roles";
 import type { InteractiveMessagePayload } from "@/lib/whatsapp/interactive";
 import type { ContactReferralSource } from "@/lib/contacts/referral-source";
+import type {
+  ConversationCategory,
+  ConversationPriority,
+  HotelConversationStatus,
+  HotelDepartment,
+} from "@/lib/hotel/types";
 
 export type {
   InteractiveMessagePayload,
@@ -46,6 +52,9 @@ export interface Profile {
    * `@/lib/auth/roles` rather than comparing this string directly.
    */
   account_role?: AccountRole;
+  /** Hotel role and departments (migration 072). Optional for old fixtures. */
+  hotel_role?: string | null;
+  departments?: string[];
   created_at: string;
 }
 
@@ -198,6 +207,27 @@ export interface Conversation {
   ai_autoreply_disabled?: boolean;
   ai_reply_count?: number;
   ai_handoff_summary?: string | null;
+  /** Hotel fields (migration 072 + 076). Optional so legacy fixtures compile. */
+  account_id?: string;
+  department?: HotelDepartment;
+  category?: ConversationCategory;
+  hotel_status?: HotelConversationStatus;
+  priority?: ConversationPriority;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  resolution_reason?: string | null;
+  reopened_at?: string | null;
+  reopened_by?: string | null;
+}
+
+/** Internal note attached to a conversation (migration 076). Never sent to the guest. */
+export interface ConversationNote {
+  id: string;
+  account_id: string;
+  conversation_id: string;
+  author_user_id: string | null;
+  note_text: string;
+  created_at: string;
 }
 
 // ============================================================

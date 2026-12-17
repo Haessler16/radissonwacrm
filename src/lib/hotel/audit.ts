@@ -73,6 +73,10 @@ export function sanitizeMetadata(
 export const AUDITED_ACTIONS: readonly HotelAuditAction[] = [
   'conversation.assigned',
   'conversation.transferred',
+  'conversation.department_changed',
+  'conversation.category_changed',
+  'conversation.priority_changed',
+  'conversation.note_created',
   'conversation.status_changed',
   'conversation.resolved',
   'conversation.reopened',

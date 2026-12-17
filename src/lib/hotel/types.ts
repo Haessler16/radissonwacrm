@@ -91,6 +91,9 @@ export type HotelConversationStatus =
 /** Legacy WACRM conversation status, kept as the physical column. */
 export type ConversationStatus = 'open' | 'pending' | 'closed'
 
+/** Explicit operational priority. Never inferred from guest wording. */
+export type ConversationPriority = 'normal' | 'high' | 'urgent'
+
 /** Knowledge lifecycle (Ficha 02 §10). */
 export type KnowledgeStatus = 'draft' | 'pending' | 'approved' | 'expired'
 
@@ -122,6 +125,10 @@ export type HotelDocumentFileType = 'pdf' | 'jpeg' | 'png' | 'webp'
 export type HotelAuditAction =
   | 'conversation.assigned'
   | 'conversation.transferred'
+  | 'conversation.department_changed'
+  | 'conversation.category_changed'
+  | 'conversation.priority_changed'
+  | 'conversation.note_created'
   | 'conversation.status_changed'
   | 'conversation.resolved'
   | 'conversation.reopened'

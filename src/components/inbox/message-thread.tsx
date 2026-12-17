@@ -9,10 +9,10 @@ import { presenceLabel } from "@/lib/presence";
 import { cn } from "@/lib/utils";
 import type {
   Conversation,
+  ConversationNote,
   Message,
   MessageReaction,
   Contact,
-  ConversationStatus,
   MessageTemplate,
   Profile,
   InteractiveMessagePayload,
@@ -27,6 +27,15 @@ import {
   RefreshCw,
   PanelRightOpen,
   PanelRightClose,
+  ArrowRightLeft,
+  StickyNote,
+  Flag,
+  Play,
+  Hourglass,
+  Users,
+  CheckCircle2,
+  RotateCcw,
+  type LucideIcon,
 } from "lucide-react";
 import { format, isToday, isYesterday, differenceInHours } from "date-fns";
 import { useLocale, useTranslations } from "next-intl";
@@ -38,7 +47,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { MessageBubble } from "./message-bubble";
 import { MessageActions } from "./message-actions";
 import { MediaLightbox } from "./media-lightbox";
@@ -61,7 +69,6 @@ import {
   templateNamesInMessages,
 } from "@/lib/whatsapp/template-message-view";
 import { contactHandle } from "@/lib/whatsapp/wa-identity";
-import { resolveAssignmentResult } from "@/lib/inbox/assignment";
 import { fetchOlderMessagePage } from "@/lib/inbox/message-history";
 import {
   businessReactionOn,
@@ -70,10 +77,34 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   confirmedSendUpdate,
   isTempMessage,
   newTempMessageId,
 } from "@/lib/inbox/optimistic-messages";
+import {
+  canAssignToDepartment,
+  canTransitionConversation,
+  isConversationPriority,
+} from "@/lib/hotel/conversations";
+import { isHotelDepartment } from "@/lib/hotel/departments";
+import { hotelStatusOf } from "@/lib/inbox/inbox-filters";
+import type {
+  ConversationPriority,
+  HotelConversationStatus,
+} from "@/lib/hotel/types";
+import { HotelStatusBadge } from "./hotel-badges";
+import { TransferDialog } from "./transfer-dialog";
+import { ResolveDialog } from "./resolve-dialog";
+import {
+  ConversationNotesPanel,
+  InternalNoteCard,
+} from "./conversation-notes";
 
 const MESSAGE_PAGE_SIZE = 200;
 
@@ -91,11 +122,17 @@ interface MessageThreadProps {
   onOlderMessagesLoaded?: (messages: Message[]) => void;
   onNewMessage: (message: Message) => void;
   onUpdateMessage: (id: string, updates: Partial<Message>) => void;
-  onStatusChange: (conversationId: string, status: ConversationStatus) => void;
-  onAssignChange: (
+  onConversationUpdate: (
     conversationId: string,
-    assignedAgentId: string | null,
+    patch: Partial<Conversation>,
   ) => void;
+  notes: ConversationNote[];
+  notesLoading: boolean;
+  notesAdding: boolean;
+  canAddNote: boolean;
+  onAddNote: (text: string) => Promise<boolean>;
+  /** Opens the details sheet on tablet/mobile. */
+  onOpenDetails?: () => void;
   /**
    * On mobile, the thread is shown full-screen with the conversation list
    * hidden. This callback lets the page deselect the active conversation
@@ -137,28 +174,51 @@ function formatDateSeparator(dateStr: string, t: ReturnType<typeof useTranslatio
   return date.toLocaleDateString(locale, { month: "long", day: "numeric", year: "numeric" });
 }
 
-function groupMessagesByDate(messages: Message[]) {
-  const groups: { date: string; messages: Message[] }[] = [];
+type TimelineItem =
+  | { kind: "message"; ts: string; message: Message }
+  | { kind: "note"; ts: string; note: ConversationNote };
+
+function groupTimelineByDate(messages: Message[], notes: ConversationNote[]) {
+  const items: TimelineItem[] = [
+    ...messages.map((message) => ({
+      kind: "message" as const,
+      ts: message.created_at,
+      message,
+    })),
+    ...notes.map((note) => ({
+      kind: "note" as const,
+      ts: note.created_at,
+      note,
+    })),
+  ].sort((a, b) => {
+    const cmp = a.ts.localeCompare(b.ts);
+    if (cmp !== 0) return cmp;
+    return (a.kind === "message" ? 0 : 1) - (b.kind === "message" ? 0 : 1);
+  });
+
+  const groups: { date: string; items: TimelineItem[] }[] = [];
   let currentDate = "";
 
-  for (const msg of messages) {
-    const day = format(new Date(msg.created_at), "yyyy-MM-dd");
+  for (const item of items) {
+    const day = format(new Date(item.ts), "yyyy-MM-dd");
     if (day !== currentDate) {
       currentDate = day;
-      groups.push({ date: msg.created_at, messages: [msg] });
+      groups.push({ date: item.ts, items: [item] });
     } else {
-      groups[groups.length - 1].messages.push(msg);
+      groups[groups.length - 1].items.push(item);
     }
   }
 
   return groups;
 }
 
-const STATUS_OPTIONS: { label: string; value: ConversationStatus; color: string }[] = [
-  { label: "Open", value: "open", color: "text-primary" },
-  { label: "Pending", value: "pending", color: "text-amber-400" },
-  { label: "Closed", value: "closed", color: "text-muted-foreground" },
-];
+const STATUS_DOT_CLASSES: Record<HotelConversationStatus, string> = {
+  new: "bg-sky-400",
+  in_progress: "bg-primary",
+  waiting_guest: "bg-amber-400",
+  waiting_team: "bg-violet-400",
+  resolved: "bg-muted-foreground",
+};
 
 /**
  * WhatsApp-style doodle background applied to the chat area (both the
@@ -180,8 +240,13 @@ export function MessageThread({
   onOlderMessagesLoaded,
   onNewMessage,
   onUpdateMessage,
-  onStatusChange,
-  onAssignChange,
+  onConversationUpdate,
+  notes,
+  notesLoading,
+  notesAdding,
+  canAddNote,
+  onAddNote,
+  onOpenDetails,
   onBack,
   resyncToken = 0,
   onRefresh,
@@ -192,8 +257,10 @@ export function MessageThread({
   const locale = useLocale();
   const tTimer = useTranslations("Inbox.sessionTimer");
   const tQuote = useTranslations("Inbox.replyQuote");
+  const tHotel = useTranslations("InboxHotel");
+  const tThreadHotel = useTranslations("InboxHotel.thread");
 
-  const { user } = useAuth();
+  const { user, can } = useAuth();
   const { getPresence, getRow, now } = usePresence();
   const [loading, setLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -204,6 +271,9 @@ export function MessageThread({
   } | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [resolveOpen, setResolveOpen] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [profilesVersion, setProfilesVersion] = useState(0);
   const [reactions, setReactions] = useState<MessageReaction[]>([]);
@@ -571,7 +641,7 @@ export function MessageThread({
       return;
     }
     el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, notes]);
 
   const handleSend = useCallback(
     async (text: string, replyToId?: string) => {
@@ -750,18 +820,70 @@ export function MessageThread({
   );
 
   const handleStatusChange = useCallback(
-    async (status: ConversationStatus) => {
+    async (status: HotelConversationStatus, resolutionReason?: string) => {
       if (!conversation) return;
-
-      const supabase = createClient();
-      await supabase
-        .from("conversations")
-        .update({ status })
-        .eq("id", conversation.id);
-
-      onStatusChange(conversation.id, status);
+      try {
+        const res = await fetch(
+          `/api/inbox/conversations/${conversation.id}/status`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              hotel_status: status,
+              resolution_reason: resolutionReason ?? null,
+              expected_updated_at: conversation.updated_at,
+            }),
+          },
+        );
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 409) {
+            toast.error(tThreadHotel("conversationChanged"));
+            onRefresh?.();
+            return;
+          }
+          toast.error(payload?.error || tThreadHotel("updateFailed"));
+          return;
+        }
+        const updated = payload?.conversation as Record<string, unknown> | undefined;
+        const reopenedFromResolved =
+          hotelStatusOf(conversation) === "resolved" && status !== "resolved";
+        onConversationUpdate(conversation.id, {
+          hotel_status: status,
+          status:
+            status === "resolved"
+              ? "closed"
+              : status === "waiting_guest" || status === "waiting_team"
+                ? "pending"
+                : "open",
+          resolution_reason:
+            status === "resolved"
+              ? typeof updated?.resolution_reason === "string"
+                ? updated.resolution_reason
+                : resolutionReason ?? null
+              : null,
+          resolved_at:
+            typeof updated?.resolved_at === "string"
+              ? updated.resolved_at
+              : status === "resolved"
+                ? new Date().toISOString()
+                : null,
+          reopened_at: reopenedFromResolved
+            ? typeof updated?.reopened_at === "string"
+              ? updated.reopened_at
+              : new Date().toISOString()
+            : conversation.reopened_at,
+          updated_at:
+            typeof updated?.updated_at === "string"
+              ? updated.updated_at
+              : new Date().toISOString(),
+        });
+        toast.success(tThreadHotel("statusChanged"));
+      } catch {
+        toast.error(tThreadHotel("updateFailed"));
+      }
     },
-    [conversation, onStatusChange]
+    [conversation, onConversationUpdate, onRefresh, tThreadHotel],
   );
 
   const handleOpenTemplates = useCallback(() => {
@@ -884,7 +1006,7 @@ export function MessageThread({
         preview: buildReplyPreview(msg, tQuote),
       });
     },
-    [authorLabelFor],
+    [authorLabelFor, tQuote],
   );
 
   // Single reaction-set primitive. emoji === "" removes; otherwise adds/swaps.
@@ -941,33 +1063,94 @@ export function MessageThread({
   const handleAssignChange = useCallback(
     async (agentId: string | null) => {
       if (!conversation) return;
-
-      const supabase = createClient();
-      const { data, error } = await supabase
-        .from("conversations")
-        .update({ assigned_agent_id: agentId })
-        .eq("id", conversation.id)
-        .select("assigned_agent_id")
-        .single();
-
-      if (error) {
-        console.error("Failed to update assignment:", error);
+      try {
+        const res = await fetch(
+          `/api/inbox/conversations/${conversation.id}/assign`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              assigned_agent_id: agentId,
+              expected_updated_at: conversation.updated_at,
+            }),
+          },
+        );
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 409) {
+            toast.error(tThreadHotel("conversationChanged"));
+            onRefresh?.();
+            return;
+          }
+          if (res.status === 400) {
+            toast.error(t("assigneeNoLongerMember"));
+            setProfilesVersion((v) => v + 1);
+            return;
+          }
+          toast.error(payload?.error || t("assignmentUpdateFailed"));
+          return;
+        }
+        const updated = payload?.conversation as Record<string, unknown> | undefined;
+        onConversationUpdate(conversation.id, {
+          assigned_agent_id:
+            agentId ??
+            (typeof updated?.assigned_agent_id === "string"
+              ? updated.assigned_agent_id
+              : undefined),
+          updated_at:
+            typeof updated?.updated_at === "string"
+              ? updated.updated_at
+              : new Date().toISOString(),
+        });
+        toast.success(tThreadHotel("assigned"));
+      } catch {
         toast.error(t("assignmentUpdateFailed"));
-        return;
       }
-
-      const { assignedAgentId, rejected } = resolveAssignmentResult(
-        agentId,
-        data?.assigned_agent_id,
-      );
-      if (rejected) {
-        toast.error(t("assigneeNoLongerMember"));
-        setProfilesVersion((v) => v + 1);
-      }
-
-      onAssignChange(conversation.id, assignedAgentId);
     },
-    [conversation, onAssignChange, t],
+    [conversation, onConversationUpdate, onRefresh, t, tThreadHotel],
+  );
+
+  const handlePriorityChange = useCallback(
+    async (priority: ConversationPriority) => {
+      if (!conversation) return;
+      try {
+        const res = await fetch(
+          `/api/inbox/conversations/${conversation.id}/priority`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              priority,
+              expected_updated_at: conversation.updated_at,
+            }),
+          },
+        );
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 409) {
+            toast.error(tThreadHotel("conversationChanged"));
+            onRefresh?.();
+            return;
+          }
+          toast.error(payload?.error || tThreadHotel("updateFailed"));
+          return;
+        }
+        const updated = payload?.conversation as Record<string, unknown> | undefined;
+        onConversationUpdate(conversation.id, {
+          priority: isConversationPriority(updated?.priority)
+            ? updated.priority
+            : priority,
+          updated_at:
+            typeof updated?.updated_at === "string"
+              ? updated.updated_at
+              : new Date().toISOString(),
+        });
+        toast.success(tThreadHotel("priorityChanged"));
+      } catch {
+        toast.error(tThreadHotel("updateFailed"));
+      }
+    },
+    [conversation, onConversationUpdate, onRefresh, tThreadHotel],
   );
 
   // Empty state — same WhatsApp-style doodle background as the active
@@ -990,15 +1173,117 @@ export function MessageThread({
   }
 
   const displayName = contact.name || contactHandle(contact);
-  const messageGroups = groupMessagesByDate(messages);
-  const currentStatus = STATUS_OPTIONS.find(
-    (s) => s.value === conversation.status
-  );
+  const timelineGroups = groupTimelineByDate(messages, notes);
+  const hotelStatus = hotelStatusOf(conversation);
+  const conversationDepartment = isHotelDepartment(conversation.department)
+    ? conversation.department
+    : "reception";
   const assignedAgentId = conversation.assigned_agent_id ?? null;
+  const assignedToCaller = assignedAgentId === user?.id;
   const currentAssignee = profiles.find((p) => p.user_id === assignedAgentId);
   const assignLabel = assignedAgentId
     ? (currentAssignee?.full_name ?? t("assigned"))
     : t("assign");
+  const priority = conversation.priority ?? "normal";
+
+  const capabilityContext = {
+    department: conversationDepartment,
+    assignedToCaller,
+  };
+  const canReply = can("conversation.reply", capabilityContext);
+  const canAssign = can("conversation.assign", capabilityContext);
+  const canResolve = can("conversation.resolve", capabilityContext);
+  const canReopen = can("conversation.reopen", capabilityContext);
+  const canTransfer = can("conversation.transfer", capabilityContext);
+
+  const assignableProfiles = profiles.filter((p) => {
+    if (!p.user_id || p.hotel_role === "viewer") return false;
+    const deps =
+      p.departments && p.departments.length > 0
+        ? p.departments
+        : (["reception"] as const);
+    return canAssignToDepartment(deps, conversationDepartment);
+  });
+
+  const transitionCtx = { canReopen, canResolve };
+  const statusActions: {
+    key: string;
+    target: HotelConversationStatus;
+    label: string;
+    icon: LucideIcon;
+    color?: string;
+    needsResolveDialog?: boolean;
+  }[] = [];
+  if (
+    hotelStatus !== "resolved" &&
+    hotelStatus !== "in_progress" &&
+    canReply &&
+    canTransitionConversation(hotelStatus, "in_progress", transitionCtx)
+  ) {
+    statusActions.push({
+      key: "start",
+      target: "in_progress",
+      label: tThreadHotel("start"),
+      icon: Play,
+      color: "text-primary",
+    });
+  }
+  if (
+    hotelStatus !== "resolved" &&
+    hotelStatus !== "waiting_guest" &&
+    canReply &&
+    canTransitionConversation(hotelStatus, "waiting_guest", transitionCtx)
+  ) {
+    statusActions.push({
+      key: "waiting_guest",
+      target: "waiting_guest",
+      label: tThreadHotel("waitGuest"),
+      icon: Hourglass,
+      color: "text-amber-400",
+    });
+  }
+  if (
+    hotelStatus !== "resolved" &&
+    hotelStatus !== "waiting_team" &&
+    canReply &&
+    canTransitionConversation(hotelStatus, "waiting_team", transitionCtx)
+  ) {
+    statusActions.push({
+      key: "waiting_team",
+      target: "waiting_team",
+      label: tThreadHotel("waitTeam"),
+      icon: Users,
+      color: "text-violet-400",
+    });
+  }
+  if (
+    hotelStatus !== "resolved" &&
+    canResolve &&
+    canTransitionConversation(hotelStatus, "resolved", transitionCtx)
+  ) {
+    statusActions.push({
+      key: "resolve",
+      target: "resolved",
+      label: tThreadHotel("resolve"),
+      icon: CheckCircle2,
+      color: "text-emerald-400",
+      needsResolveDialog: true,
+    });
+  }
+  if (
+    hotelStatus === "resolved" &&
+    canReopen &&
+    canTransitionConversation(hotelStatus, "in_progress", transitionCtx)
+  ) {
+    statusActions.push({
+      key: "reopen",
+      target: "in_progress",
+      label: tThreadHotel("reopen"),
+      icon: RotateCcw,
+      color: "text-primary",
+    });
+  }
+  const canChangeStatus = statusActions.length > 0;
 
   return (
     // `min-w-0` is load-bearing: the page already puts min-w-0 on the
@@ -1031,9 +1316,29 @@ export function MessageThread({
           </div>
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold text-foreground">{displayName}</h2>
-            <p className="truncate text-xs text-muted-foreground">
-              {contactHandle(contact)}
-            </p>
+            <div className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <span className="truncate">{contactHandle(contact)}</span>
+              <span className="hidden shrink-0 sm:inline">·</span>
+              <span className="hidden min-w-0 items-center gap-1 truncate sm:flex">
+                {assignedAgentId && currentAssignee && (
+                  <PresenceDot
+                    status={getPresence(assignedAgentId)}
+                    label={presenceLabel(
+                      getPresence(assignedAgentId),
+                      getRow(assignedAgentId)?.last_seen_at ?? null,
+                      now,
+                    )}
+                  />
+                )}
+                <span className="truncate">
+                  {assignedAgentId
+                    ? tThreadHotel("handledBy", {
+                        name: currentAssignee?.full_name ?? t("assigned"),
+                      })
+                    : `${tHotel("thread.assignee")}: —`}
+                </span>
+              </span>
+            </div>
           </div>
           {/* Session timer badge — hidden on the narrowest phones so
               the name + back arrow keep their room. */}
@@ -1090,7 +1395,7 @@ export function MessageThread({
               aria-label={t("refreshConversation")}
               title={t("refresh")}
               className={cn(
-                "inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-60",
+                "hidden h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-60 sm:inline-flex",
               )}
             >
               <RefreshCw
@@ -1099,95 +1404,198 @@ export function MessageThread({
             </button>
           )}
 
-          {/* Status dropdown */}
-          <DropdownMenu>
-            <DropdownMenuTrigger className={cn(
-                  "inline-flex items-center justify-center h-7 gap-1 px-2 text-xs rounded-md hover:bg-muted",
-                  currentStatus?.color ?? "text-muted-foreground"
-                )}>
-                {currentStatus ? t(`status${currentStatus.label}`) : t("status")}
-                <ChevronDown className="h-3 w-3" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              className="border-border bg-popover"
+          {/* Mobile/tablet details sheet */}
+          {onOpenDetails && (
+            <button
+              type="button"
+              onClick={onOpenDetails}
+              aria-label={tThreadHotel("details")}
+              title={tThreadHotel("details")}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground lg:hidden"
             >
-              {STATUS_OPTIONS.map((opt) => (
-                <DropdownMenuItem
-                  key={opt.value}
-                  onClick={() => handleStatusChange(opt.value)}
-                  className={cn("text-sm", opt.color)}
-                >
-                  {t(`status${opt.label}`)}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuContent>
-          </DropdownMenu>
+              <PanelRightOpen className="h-4 w-4" />
+            </button>
+          )}
 
-          {/* Assign dropdown */}
-          <DropdownMenu>
-            <DropdownMenuTrigger
-              className={cn(
-                "inline-flex items-center justify-center h-7 gap-1 px-2 text-xs rounded-md hover:bg-muted",
-                assignedAgentId ? "text-primary" : "text-muted-foreground"
-              )}
-            >
-              <UserPlus className="h-3 w-3" />
-              <span className="hidden sm:inline">{assignLabel}</span>
-              <ChevronDown className="h-3 w-3" />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              className="border-border bg-popover"
-            >
-              {profiles.length === 0 ? (
-                <DropdownMenuItem disabled className="text-sm text-muted-foreground">
-                  {t("noTeammates")}
-                </DropdownMenuItem>
-              ) : (
-                profiles.map((p) => {
-                  const isSelected = p.user_id === assignedAgentId;
-                  const presence = getPresence(p.user_id);
+          {/* Internal notes */}
+          <button
+            type="button"
+            onClick={() => setNotesOpen(true)}
+            aria-label={tThreadHotel("notes")}
+            title={tThreadHotel("notes")}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground sm:h-7 sm:w-7"
+          >
+            <StickyNote className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+          </button>
+
+          {/* Priority */}
+          {canReply && (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                aria-label={tThreadHotel("priorityLabel")}
+                title={tThreadHotel("priorityLabel")}
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs hover:bg-muted sm:h-7 sm:px-2"
+              >
+                <Flag
+                  className={cn(
+                    "h-3.5 w-3.5",
+                    priority === "urgent"
+                      ? "text-red-400"
+                      : priority === "high"
+                        ? "text-amber-400"
+                        : "text-muted-foreground",
+                  )}
+                />
+                <span className="hidden md:inline">
+                  {tHotel(`priority.${priority}`)}
+                </span>
+                <ChevronDown className="hidden h-3 w-3 text-muted-foreground md:inline" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="border-border bg-popover">
+                {(["normal", "high", "urgent"] as const).map((p) => (
+                  <DropdownMenuItem
+                    key={p}
+                    onClick={() => void handlePriorityChange(p)}
+                    className={cn(
+                      "text-sm",
+                      priority === p
+                        ? "text-primary"
+                        : "text-popover-foreground",
+                    )}
+                  >
+                    {priority === p && <Check className="mr-2 h-3 w-3" />}
+                    {tHotel(`priority.${p}`)}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+
+          {/* Status */}
+          {canChangeStatus ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                aria-label={tThreadHotel("statusMenu")}
+                title={tThreadHotel("statusMenu")}
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs hover:bg-muted sm:h-7 sm:px-2"
+              >
+                <HotelStatusBadge
+                  status={hotelStatus}
+                  className="hidden sm:inline-flex"
+                />
+                <span
+                  className={cn(
+                    "h-2.5 w-2.5 rounded-full sm:hidden",
+                    STATUS_DOT_CLASSES[hotelStatus],
+                  )}
+                />
+                <ChevronDown className="h-3 w-3 text-muted-foreground" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="border-border bg-popover">
+                {statusActions.map((action) => {
+                  const Icon = action.icon;
                   return (
                     <DropdownMenuItem
-                      key={p.id}
-                      onClick={() => handleAssignChange(p.user_id)}
-                      className={cn(
-                        "text-sm",
-                        isSelected ? "text-primary" : "text-popover-foreground"
-                      )}
+                      key={action.key}
+                      onClick={() => {
+                        if (action.needsResolveDialog) setResolveOpen(true);
+                        else void handleStatusChange(action.target);
+                      }}
+                      className={cn("text-sm", action.color)}
                     >
-                      <PresenceDot
-                        status={presence}
-                        label={presenceLabel(
-                          presence,
-                          getRow(p.user_id)?.last_seen_at ?? null,
-                          now
-                        )}
-                        className="mr-2"
-                      />
-                      <span className="flex-1">
-                        {p.full_name}
-                        {p.user_id === user?.id ? t("me") : ""}
-                      </span>
-                      {isSelected && <Check className="ml-2 h-3 w-3" />}
+                      <Icon className="mr-2 h-3.5 w-3.5" />
+                      {action.label}
                     </DropdownMenuItem>
                   );
-                })
-              )}
-              {assignedAgentId && (
-                <>
-                  <DropdownMenuSeparator className="bg-border" />
+                })}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : (
+            <HotelStatusBadge status={hotelStatus} />
+          )}
+
+          {/* Transfer */}
+          {canTransfer && (
+            <button
+              type="button"
+              onClick={() => setTransferOpen(true)}
+              aria-label={tThreadHotel("transfer")}
+              title={tThreadHotel("transfer")}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground sm:h-7 sm:w-7"
+            >
+              <ArrowRightLeft className="h-4 w-4 sm:h-3.5 sm:w-3.5" />
+            </button>
+          )}
+
+          {/* Assign */}
+          {canAssign && (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                aria-label={tHotel("thread.assignment")}
+                className={cn(
+                  "inline-flex h-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs hover:bg-muted sm:h-7 sm:px-2",
+                  assignedAgentId ? "text-primary" : "text-muted-foreground",
+                )}
+              >
+                <UserPlus className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
+                <span className="hidden sm:inline">{assignLabel}</span>
+                <ChevronDown className="h-3 w-3" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="border-border bg-popover">
+                {assignableProfiles.length === 0 ? (
                   <DropdownMenuItem
-                    onClick={() => handleAssignChange(null)}
+                    disabled
                     className="text-sm text-muted-foreground"
                   >
-                    {t("unassign")}
+                    {tThreadHotel("noTeammates")}
                   </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
+                ) : (
+                  assignableProfiles.map((p) => {
+                    const isSelected = p.user_id === assignedAgentId;
+                    const presence = getPresence(p.user_id);
+                    return (
+                      <DropdownMenuItem
+                        key={p.user_id}
+                        onClick={() => void handleAssignChange(p.user_id)}
+                        className={cn(
+                          "text-sm",
+                          isSelected
+                            ? "text-primary"
+                            : "text-popover-foreground",
+                        )}
+                      >
+                        <PresenceDot
+                          status={presence}
+                          label={presenceLabel(
+                            presence,
+                            getRow(p.user_id)?.last_seen_at ?? null,
+                            now,
+                          )}
+                          className="mr-2"
+                        />
+                        <span className="flex-1">
+                          {p.full_name}
+                          {p.user_id === user?.id ? tThreadHotel("me") : ""}
+                        </span>
+                        {isSelected && <Check className="ml-2 h-3 w-3" />}
+                      </DropdownMenuItem>
+                    );
+                  })
+                )}
+                {assignedAgentId && (
+                  <>
+                    <DropdownMenuSeparator className="bg-border" />
+                    <DropdownMenuItem
+                      onClick={() => void handleAssignChange(null)}
+                      className="text-sm text-muted-foreground"
+                    >
+                      {tThreadHotel("unassign")}
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
       </div>
 
@@ -1197,7 +1605,7 @@ export function MessageThread({
           <div className="flex items-center justify-center py-12">
             <div className="h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent" />
           </div>
-        ) : messages.length === 0 ? (
+        ) : messages.length === 0 && notes.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-12">
             <p className="text-sm text-muted-foreground">{t("noMessagesYet")}</p>
             <p className="text-xs text-muted-foreground">
@@ -1218,7 +1626,7 @@ export function MessageThread({
                 </Button>
               </div>
             )}
-            {messageGroups.map((group) => (
+            {timelineGroups.map((group) => (
               <div key={group.date}>
                 {/* Date separator */}
                 <div className="mb-4 flex items-center justify-center">
@@ -1228,7 +1636,21 @@ export function MessageThread({
                 </div>
                 {/* Messages */}
                 <div className="space-y-2">
-                  {group.messages.map((msg) => {
+                  {group.items.map((item) => {
+                    if (item.kind === "note") {
+                      const author = profiles.find(
+                        (p) => p.user_id === item.note.author_user_id,
+                      );
+                      return (
+                        <InternalNoteCard
+                          key={`note-${item.note.id}`}
+                          note={item.note}
+                          authorName={author?.full_name ?? null}
+                          className="mx-auto w-full max-w-md"
+                        />
+                      );
+                    }
+                    const msg = item.message;
                     const parent = msg.reply_to_message_id
                       ? messagesById.get(msg.reply_to_message_id)
                       : null;
@@ -1290,7 +1712,9 @@ export function MessageThread({
         currentUserId={user?.id}
         onChange={(patch) => {
           if ("assigned_agent_id" in patch) {
-            onAssignChange(conversation.id, patch.assigned_agent_id ?? null);
+            onConversationUpdate(conversation.id, {
+              assigned_agent_id: patch.assigned_agent_id ?? undefined,
+            });
           }
         }}
       />
@@ -1299,6 +1723,7 @@ export function MessageThread({
       <MessageComposer
         conversationId={conversation.id}
         sessionExpired={sessionInfo.expired}
+        canReply={canReply}
         onSend={handleSend}
         onSendMedia={handleSendMedia}
         onSendInteractive={handleSendInteractive}
@@ -1306,6 +1731,39 @@ export function MessageThread({
         replyTo={replyTo}
         onClearReply={() => setReplyTo(null)}
       />
+
+      <TransferDialog
+        open={transferOpen}
+        onOpenChange={setTransferOpen}
+        conversation={conversation}
+        profiles={profiles}
+        onTransferred={(patch) => onConversationUpdate(conversation.id, patch)}
+        onConflict={onRefresh}
+      />
+
+      <ResolveDialog
+        open={resolveOpen}
+        onOpenChange={setResolveOpen}
+        conversation={conversation}
+        onResolved={(patch) => onConversationUpdate(conversation.id, patch)}
+        onConflict={onRefresh}
+      />
+
+      <Dialog open={notesOpen} onOpenChange={setNotesOpen}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{tThreadHotel("notesTitle")}</DialogTitle>
+          </DialogHeader>
+          <ConversationNotesPanel
+            notes={notes}
+            loading={notesLoading}
+            adding={notesAdding}
+            canAdd={canReply && canAddNote}
+            onAdd={onAddNote}
+            profiles={profiles}
+          />
+        </DialogContent>
+      </Dialog>
 
       <TemplatePicker
         open={templateModalOpen}

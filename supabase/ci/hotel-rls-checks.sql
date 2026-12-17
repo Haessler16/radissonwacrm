@@ -32,6 +32,9 @@
 --   5. Documents and audit trail by role.
 --   6. Triggers: status <-> hotel_status sync, and the refusal of
 --      self-promotion through `profiles`.
+--   7. Inbox operations (migration 076): assignment, transfer,
+--      status/resolve/reopen, priority, internal notes, optimistic
+--      concurrency, audit rows and cross-account denial.
 --
 -- Not covered here (see docs/radisson/rls-testing.md §4): Route
 -- Handlers, Storage policies, and the account/invitation RPCs.
@@ -384,6 +387,310 @@ BEGIN
 
   SELECT count(*) INTO v_count FROM hotel_documents WHERE document_class = 'guest_personal';
   PERFORM pg_temp.expect_ok(v_count = 1, format('admin sees the guest personal document (got %s)', v_count));
+END $$;
+
+-- ============================================================
+-- 7. Inbox operations (migration 076)
+-- ============================================================
+-- Admin (owner A) is still the active session from section 6.
+DO $$
+DECLARE
+  v_result JSONB;
+  v_conv RECORD;
+  v_count INTEGER;
+BEGIN
+  v_result := assign_conversation('d0000000-0000-4000-8000-0000000000a1', NULL, NULL);
+  PERFORM pg_temp.expect_ok((v_result->>'changed')::BOOLEAN = TRUE, 'admin can unassign a conversation');
+
+  SELECT * INTO v_conv FROM conversations WHERE id = 'd0000000-0000-4000-8000-0000000000a1';
+  PERFORM pg_temp.expect_ok(v_conv.assigned_agent_id IS NULL, 'assignment was persisted');
+
+  BEGIN
+    PERFORM set_conversation_priority('d0000000-0000-4000-8000-0000000000a1', 'high', '2000-01-01T00:00:00Z');
+    RAISE EXCEPTION 'FAILED: stale expected_updated_at was accepted';
+  EXCEPTION WHEN serialization_failure THEN
+    RAISE NOTICE 'ok: stale expected_updated_at is rejected with 40001';
+  END;
+
+  v_result := set_conversation_priority('d0000000-0000-4000-8000-0000000000a1', 'high', NULL);
+  PERFORM pg_temp.expect_ok(v_result->>'priority' = 'high', 'priority is explicit and persisted');
+
+  SELECT count(*) INTO v_count
+  FROM hotel_audit_events
+  WHERE entity_id = 'd0000000-0000-4000-8000-0000000000a1'
+    AND action = 'conversation.priority_changed';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'priority change is audited');
+END $$;
+
+-- Receptionist: cannot assign a free thread, can add notes, resolve
+-- and transfer only inside her department; cannot reopen an unassigned
+-- thread (scope assigned).
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"a0000000-0000-4000-8000-000000000003","role":"authenticated"}',
+  true
+);
+
+DO $$
+DECLARE
+  v_result JSONB;
+  v_conv RECORD;
+  v_count INTEGER;
+BEGIN
+  BEGIN
+    PERFORM assign_conversation('d0000000-0000-4000-8000-0000000000a1', 'a0000000-0000-4000-8000-000000000003', NULL);
+    RAISE EXCEPTION 'FAILED: receptionist assigned a free conversation';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: receptionist cannot assign a free conversation';
+  END;
+
+  v_result := add_conversation_note('d0000000-0000-4000-8000-0000000000a1', 'Aguardando retorno da governança');
+  PERFORM pg_temp.expect_ok(
+    v_result->>'note_text' = 'Aguardando retorno da governança',
+    'receptionist adds an internal note'
+  );
+
+  SELECT count(*) INTO v_count
+  FROM messages
+  WHERE content_text = 'Aguardando retorno da governança';
+  PERFORM pg_temp.expect_ok(v_count = 0, 'internal note is never written to messages');
+
+  BEGIN
+    PERFORM transfer_conversation(
+      'd0000000-0000-4000-8000-0000000000a1', 'events', NULL, 'events', NULL, NULL, NULL
+    );
+    RAISE EXCEPTION 'FAILED: receptionist transferred to events';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: receptionist cannot transfer to events';
+  END;
+
+  v_result := set_conversation_status(
+    'd0000000-0000-4000-8000-0000000000a1', 'resolved', 'Hóspede atendido', NULL
+  );
+  PERFORM pg_temp.expect_ok(v_result->>'hotel_status' = 'resolved', 'receptionist resolves with a reason');
+
+  SELECT * INTO v_conv
+  FROM conversations
+  WHERE id = 'd0000000-0000-4000-8000-0000000000a1';
+  PERFORM pg_temp.expect_ok(v_conv.hotel_status = 'resolved', 'hotel_status becomes resolved');
+  PERFORM pg_temp.expect_ok(v_conv.status = 'closed', 'legacy status follows the hotel status');
+  PERFORM pg_temp.expect_ok(v_conv.resolved_by = auth.uid(), 'resolved_by records the actor');
+  PERFORM pg_temp.expect_ok(v_conv.resolution_reason = 'Hóspede atendido', 'resolution reason is stored');
+
+  BEGIN
+    PERFORM set_conversation_status('d0000000-0000-4000-8000-0000000000a1', 'in_progress', NULL, NULL);
+    RAISE EXCEPTION 'FAILED: receptionist reopened an unassigned thread';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: receptionist cannot reopen a thread that is not hers';
+  END;
+END $$;
+
+-- Admin assigns back to the receptionist, who can then reopen it.
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"a0000000-0000-4000-8000-000000000001","role":"authenticated"}',
+  true
+);
+
+DO $$
+DECLARE
+  v_result JSONB;
+BEGIN
+  v_result := assign_conversation(
+    'd0000000-0000-4000-8000-0000000000a1',
+    'a0000000-0000-4000-8000-000000000003',
+    NULL
+  );
+  PERFORM pg_temp.expect_ok(
+    v_result->>'assigned_agent_id' = 'a0000000-0000-4000-8000-000000000003',
+    'admin assigns the conversation to the receptionist'
+  );
+END $$;
+
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"a0000000-0000-4000-8000-000000000003","role":"authenticated"}',
+  true
+);
+
+DO $$
+DECLARE
+  v_result JSONB;
+  v_conv RECORD;
+  v_count INTEGER;
+BEGIN
+  v_result := set_conversation_status(
+    'd0000000-0000-4000-8000-0000000000a1', 'in_progress', NULL, NULL
+  );
+  PERFORM pg_temp.expect_ok(v_result->>'hotel_status' = 'in_progress', 'assignee can reopen a resolved thread');
+
+  SELECT * INTO v_conv
+  FROM conversations
+  WHERE id = 'd0000000-0000-4000-8000-0000000000a1';
+  PERFORM pg_temp.expect_ok(v_conv.hotel_status = 'in_progress', 'reopened hotel_status is in_progress');
+  PERFORM pg_temp.expect_ok(v_conv.status = 'open', 'legacy status returns to open');
+  PERFORM pg_temp.expect_ok(v_conv.reopened_by = auth.uid(), 'reopened_by records the actor');
+  PERFORM pg_temp.expect_ok(v_conv.resolution_reason = 'Hóspede atendido', 'history is preserved on reopen');
+
+  SELECT count(*) INTO v_count FROM conversation_notes WHERE conversation_id = 'd0000000-0000-4000-8000-0000000000a1';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'receptionist reads notes of her department');
+END $$;
+
+-- Viewer: read-only, cannot write notes, status or priority.
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"a0000000-0000-4000-8000-000000000005","role":"authenticated"}',
+  true
+);
+
+DO $$
+BEGIN
+  BEGIN
+    PERFORM add_conversation_note('d0000000-0000-4000-8000-0000000000a1', 'viewer note');
+    RAISE EXCEPTION 'FAILED: viewer added a note';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: viewer cannot add an internal note';
+  END;
+
+  BEGIN
+    PERFORM set_conversation_priority('d0000000-0000-4000-8000-0000000000a1', 'urgent', NULL);
+    RAISE EXCEPTION 'FAILED: viewer changed priority';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: viewer cannot change priority';
+  END;
+
+  BEGIN
+    PERFORM set_conversation_status('d0000000-0000-4000-8000-0000000000a1', 'resolved', 'viewer', NULL);
+    RAISE EXCEPTION 'FAILED: viewer resolved a thread';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: viewer cannot resolve a thread';
+  END;
+END $$;
+
+-- Account B cannot call any inbox RPC on account A.
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"b0000000-0000-4000-8000-000000000002","role":"authenticated"}',
+  true
+);
+
+DO $$
+DECLARE
+  v_count INTEGER;
+BEGIN
+  BEGIN
+    PERFORM assign_conversation('d0000000-0000-4000-8000-0000000000a1', NULL, NULL);
+    RAISE EXCEPTION 'FAILED: account B assigned an A conversation';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: account B cannot assign account A conversation';
+  END;
+
+  BEGIN
+    PERFORM add_conversation_note('d0000000-0000-4000-8000-0000000000a2', 'cross-account note');
+    RAISE EXCEPTION 'FAILED: account B added a note to A';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'ok: account B cannot add a note to account A';
+  END;
+
+  SELECT count(*) INTO v_count FROM conversation_notes;
+  PERFORM pg_temp.expect_ok(v_count = 0, format('account B reads no notes from account A (got %s)', v_count));
+END $$;
+
+-- Admin: transfer the events thread to reception with assignee + note.
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"a0000000-0000-4000-8000-000000000001","role":"authenticated"}',
+  true
+);
+
+DO $$
+DECLARE
+  v_result JSONB;
+  v_conv RECORD;
+  v_count INTEGER;
+BEGIN
+  -- Admin is the only role that can read hotel_audit_events (supervision).
+  SELECT count(*) INTO v_count
+  FROM hotel_audit_events
+  WHERE entity_id = 'd0000000-0000-4000-8000-0000000000a1'
+    AND action = 'conversation.note_created';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'internal note is audited');
+
+  SELECT count(*) INTO v_count
+  FROM hotel_audit_events
+  WHERE entity_id = 'd0000000-0000-4000-8000-0000000000a1'
+    AND action = 'conversation.resolved';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'resolution is audited');
+
+  SELECT count(*) INTO v_count
+  FROM hotel_audit_events
+  WHERE entity_id = 'd0000000-0000-4000-8000-0000000000a1'
+    AND action = 'conversation.reopened';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'reopen is audited');
+
+  v_result := transfer_conversation(
+    'd0000000-0000-4000-8000-0000000000a2',
+    'reception',
+    'a0000000-0000-4000-8000-000000000003',
+    'reservations',
+    'urgent',
+    'Transferido para a recepção',
+    NULL
+  );
+  PERFORM pg_temp.expect_ok(v_result->>'department' = 'reception', 'admin transfers to reception');
+
+  SELECT * INTO v_conv
+  FROM conversations
+  WHERE id = 'd0000000-0000-4000-8000-0000000000a2';
+  PERFORM pg_temp.expect_ok(v_conv.department = 'reception', 'department change persisted');
+  PERFORM pg_temp.expect_ok(
+    v_conv.assigned_agent_id = 'a0000000-0000-4000-8000-000000000003',
+    'destination assignee persisted'
+  );
+  PERFORM pg_temp.expect_ok(v_conv.category = 'reservations', 'category updated on transfer');
+  PERFORM pg_temp.expect_ok(v_conv.priority = 'urgent', 'priority updated on transfer');
+
+  SELECT count(*) INTO v_count
+  FROM hotel_audit_events
+  WHERE entity_id = 'd0000000-0000-4000-8000-0000000000a2'
+    AND action = 'conversation.transferred';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'transfer is audited');
+
+  SELECT count(*) INTO v_count
+  FROM hotel_audit_events
+  WHERE entity_id = 'd0000000-0000-4000-8000-0000000000a2'
+    AND action = 'conversation.department_changed';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'department change is audited');
+
+  SELECT count(*) INTO v_count
+  FROM hotel_audit_events
+  WHERE entity_id = 'd0000000-0000-4000-8000-0000000000a2'
+    AND action = 'conversation.note_created';
+  PERFORM pg_temp.expect_ok(v_count >= 1, 'transfer note is audited');
+
+  SELECT count(*) INTO v_count
+  FROM conversation_notes
+  WHERE conversation_id = 'd0000000-0000-4000-8000-0000000000a2'
+    AND note_text = 'Transferido para a recepção';
+  PERFORM pg_temp.expect_ok(v_count = 1, 'transfer note stored on the conversation');
+END $$;
+
+-- After the transfer the events user no longer reads the thread.
+SELECT set_config(
+  'request.jwt.claims',
+  '{"sub":"a0000000-0000-4000-8000-000000000004","role":"authenticated"}',
+  true
+);
+
+DO $$
+DECLARE
+  v_count INTEGER;
+BEGIN
+  SELECT count(*) INTO v_count FROM conversations;
+  PERFORM pg_temp.expect_ok(v_count = 0, format('events no longer reads the transferred thread (got %s)', v_count));
+
+  SELECT count(*) INTO v_count FROM conversation_notes WHERE conversation_id = 'd0000000-0000-4000-8000-0000000000a2';
+  PERFORM pg_temp.expect_ok(v_count = 0, format('events no longer reads notes of the transferred thread (got %s)', v_count));
 END $$;
 
 RESET ROLE;

@@ -177,6 +177,7 @@ export async function POST(request: Request) {
         conversation_id: conversationId,
         message_id: result.messageId,
         whatsapp_message_id: result.whatsappMessageId,
+        simulated: result.simulated === true,
       })
     } catch (err) {
       if (err instanceof SendMessageError) {

@@ -6,8 +6,10 @@ import {
   buildAssignmentUpdate,
   canAssignToDepartment,
   canTransitionConversation,
+  isConversationPriority,
   isHotelConversationStatus,
   isOpenStatus,
+  priorityLabel,
   statusLabel,
   toHotelStatus,
   toLegacyStatus,
@@ -95,5 +97,17 @@ describe('assignment rules', () => {
       assigned_agent_id: null,
       expectedUpdatedAt: undefined,
     })
+  })
+})
+
+describe('conversation priorities (Ficha 03)', () => {
+  it('validates and labels the explicit priority values', () => {
+    expect(isConversationPriority('normal')).toBe(true)
+    expect(isConversationPriority('high')).toBe(true)
+    expect(isConversationPriority('urgent')).toBe(true)
+    expect(isConversationPriority('automatic')).toBe(false)
+    expect(priorityLabel('normal')).toBe('Normal')
+    expect(priorityLabel('high')).toBe('Alta')
+    expect(priorityLabel('urgent')).toBe('Urgente')
   })
 })

@@ -1,4 +1,11 @@
 import type { Conversation, ConversationStatus } from "@/types";
+import type {
+  ConversationCategory,
+  ConversationPriority,
+  HotelConversationStatus,
+  HotelDepartment,
+} from "@/lib/hotel/types";
+import { toHotelStatus } from "@/lib/hotel/conversations";
 
 export const INBOX_FILTERS = [
   "all",
@@ -9,6 +16,11 @@ export const INBOX_FILTERS = [
   "open",
   "pending",
   "closed",
+  "mine",
+  "in_progress",
+  "waiting_guest",
+  "waiting_team",
+  "resolved",
 ] as const;
 
 export type InboxFilter = (typeof INBOX_FILTERS)[number];
@@ -20,6 +32,10 @@ export function parseInboxFilter(raw: string | null | undefined): InboxFilter {
   return (INBOX_FILTERS as readonly string[]).includes(raw ?? "")
     ? (raw as InboxFilter)
     : "all";
+}
+
+export function hotelStatusOf(c: Conversation): HotelConversationStatus {
+  return c.hotel_status ?? toHotelStatus(c.status);
 }
 
 export function isAwaitingReply(c: Conversation): boolean {
@@ -42,6 +58,7 @@ export function applyInboxFilter(
   conversations: Conversation[],
   filter: InboxFilter,
   now: number,
+  currentUserId?: string | null,
 ): Conversation[] {
   switch (filter) {
     case "all":
@@ -53,8 +70,82 @@ export function applyInboxFilter(
     case "expiring":
       return conversations.filter((c) => isWindowClosing(c, now)).sort(byOldestInbound);
     case "unassigned":
-      return conversations.filter((c) => c.status === "open" && !c.assigned_agent_id);
+      return conversations.filter(
+        (c) => hotelStatusOf(c) !== "resolved" && !c.assigned_agent_id,
+      );
+    case "mine":
+      return conversations.filter(
+        (c) => !!currentUserId && c.assigned_agent_id === currentUserId,
+      );
+    case "in_progress":
+    case "waiting_guest":
+    case "waiting_team":
+    case "resolved":
+      return conversations.filter((c) => hotelStatusOf(c) === filter);
     default:
       return conversations.filter((c) => c.status === (filter as ConversationStatus));
   }
+}
+
+export interface HotelConversationFilters {
+  department: HotelDepartment | "all";
+  category: ConversationCategory | "all";
+  assignedAgentId: string | "all" | "unassigned";
+  priority: ConversationPriority | "all";
+  /** 0 = any date; otherwise last interaction within N days. */
+  lastInteractionDays: 0 | 1 | 7 | 30;
+  unreadOnly: boolean;
+}
+
+export const DEFAULT_HOTEL_FILTERS: HotelConversationFilters = {
+  department: "all",
+  category: "all",
+  assignedAgentId: "all",
+  priority: "all",
+  lastInteractionDays: 0,
+  unreadOnly: false,
+};
+
+/** Additional filters from Ficha 03 §5. Pure and easy to unit-test. */
+export function matchesHotelFilters(
+  c: Conversation,
+  filters: HotelConversationFilters,
+  now: number,
+): boolean {
+  if (filters.department !== "all" && (c.department ?? "reception") !== filters.department) {
+    return false;
+  }
+  if (filters.category !== "all" && (c.category ?? "other") !== filters.category) {
+    return false;
+  }
+  if (filters.priority !== "all" && (c.priority ?? "normal") !== filters.priority) {
+    return false;
+  }
+  if (filters.assignedAgentId === "unassigned") {
+    if (c.assigned_agent_id) return false;
+  } else if (
+    filters.assignedAgentId !== "all" &&
+    c.assigned_agent_id !== filters.assignedAgentId
+  ) {
+    return false;
+  }
+  if (filters.unreadOnly && c.unread_count <= 0) return false;
+  if (filters.lastInteractionDays > 0) {
+    const ts = c.last_message_at ?? c.updated_at ?? c.created_at;
+    const time = new Date(ts).getTime();
+    if (!Number.isFinite(time)) return false;
+    if (now - time > filters.lastInteractionDays * 24 * 60 * 60 * 1000) return false;
+  }
+  return true;
+}
+
+export function hasActiveHotelFilters(filters: HotelConversationFilters): boolean {
+  return (
+    filters.department !== "all" ||
+    filters.category !== "all" ||
+    filters.assignedAgentId !== "all" ||
+    filters.priority !== "all" ||
+    filters.lastInteractionDays !== 0 ||
+    filters.unreadOnly
+  );
 }

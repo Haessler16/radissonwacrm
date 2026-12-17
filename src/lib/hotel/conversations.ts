@@ -1,4 +1,5 @@
 import type {
+  ConversationPriority,
   ConversationStatus,
   HotelConversationStatus,
 } from './types'
@@ -56,6 +57,29 @@ export function isHotelConversationStatus(
 
 export function statusLabel(status: HotelConversationStatus): string {
   return BY_KEY.get(status)?.label ?? status
+}
+
+export const CONVERSATION_PRIORITIES: readonly ConversationPriority[] = [
+  'normal',
+  'high',
+  'urgent',
+] as const
+
+export const PRIORITY_LABELS: Record<ConversationPriority, string> = {
+  normal: 'Normal',
+  high: 'Alta',
+  urgent: 'Urgente',
+}
+
+export function isConversationPriority(value: unknown): value is ConversationPriority {
+  return (
+    typeof value === 'string' &&
+    (CONVERSATION_PRIORITIES as readonly string[]).includes(value)
+  )
+}
+
+export function priorityLabel(priority: ConversationPriority): string {
+  return PRIORITY_LABELS[priority] ?? priority
 }
 
 export function isOpenStatus(status: HotelConversationStatus): boolean {

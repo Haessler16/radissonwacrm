@@ -40,6 +40,7 @@ import {
 } from "@/lib/whatsapp/template-message-view";
 import { useTranslations } from "next-intl";
 
+
 interface MessageBubbleProps {
   message: Message;
   template?: MessageTemplate | null;
@@ -381,8 +382,11 @@ export function MessageBubble({
   onOpenMedia,
 }: MessageBubbleProps) {
   const t = useTranslations("Inbox.bubble");
+  const tHotel = useTranslations("InboxHotel.thread");
 
   const isAgent = message.sender_type === "agent" || message.sender_type === "bot";
+  const simulated =
+    isAgent && typeof message.message_id === "string" && message.message_id.startsWith("wamid.mock.");
   const time = format(new Date(message.created_at), "HH:mm");
   const failure = isAgent ? failureReason(message) : null;
 
@@ -423,6 +427,15 @@ export function MessageBubble({
             isAgent ? "justify-end" : "justify-start",
           )}
         >
+          {/* Mock-provider badge — clearly marks simulated sends. */}
+          {simulated && (
+            <span
+              className="inline-flex items-center gap-0.5 rounded-full bg-primary-foreground/20 px-1.5 py-px text-[9px] font-semibold uppercase leading-none tracking-wide text-primary-foreground"
+              title={tHotel("testBadgeTitle")}
+            >
+              {tHotel("testBadge")}
+            </span>
+          )}
           {/* AI badge — only on replies the auto-reply bot generated
               (always outbound, so it sits on the primary fill). Lets
               agents tell an AI reply from their own / a Flow's at a

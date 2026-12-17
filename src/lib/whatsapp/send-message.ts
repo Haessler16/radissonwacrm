@@ -98,6 +98,8 @@ export interface SendMessageResult {
   messageId: string;
   /** Meta's `wamid` for the delivered message. */
   whatsappMessageId: string;
+  /** True only when the mock provider handled the send. */
+  simulated?: boolean;
 }
 
 /**
@@ -358,7 +360,31 @@ export async function sendMessageToConversation(
     sendLanguage = resolved.language;
   }
 
+  const mockBody =
+    messageType === 'interactive'
+      ? interactivePayload!.body
+      : messageType === 'template'
+        ? templateContentText(
+            templateRow,
+            templateBodyParams(templateParams, templateMessageParams),
+            contentText
+          ) || templateName || '[template]'
+        : contentText || `[${messageType}]`
+
   const attempt = async (phone: string): Promise<string> => {
+    // Mock mode must never touch Meta, regardless of the message type.
+    // The provider records the simulated send and returns a wamid.mock id.
+    if (isMock) {
+      const result = await provider.sendText({
+        phoneNumberId,
+        accessToken,
+        to: phone,
+        text: mockBody,
+        contextMessageId,
+        idempotencyKey: replyToMessageId ?? undefined,
+      })
+      return result.messageId
+    }
     if (messageType === 'template') {
       const result = await sendTemplateMessage({
         phoneNumberId,
@@ -434,7 +460,7 @@ export async function sendMessageToConversation(
   try {
     // Variants only make sense for a phone number — a BSUID is opaque
     // and has exactly one correct form, so it gets a single attempt.
-    const variants = hasValidPhone ? phoneVariants(sanitizedPhone) : [sendTarget];
+    const variants = hasValidPhone && !isMock ? phoneVariants(sanitizedPhone) : [sendTarget];
     let lastError: unknown = null;
 
     for (const variant of variants) {
@@ -526,7 +552,9 @@ export async function sendMessageToConversation(
     );
   }
 
-  await applyPendingMessageStatuses(supabaseAdmin(), accountId, waMessageId);
+  if (!isMock) {
+    await applyPendingMessageStatuses(supabaseAdmin(), accountId, waMessageId);
+  }
 
   const lastMessageText =
     messageType === 'interactive'
@@ -566,5 +594,9 @@ export async function sendMessageToConversation(
     );
   }
 
-  return { messageId: messageRecord.id, whatsappMessageId: waMessageId };
+  return {
+    messageId: messageRecord.id,
+    whatsappMessageId: waMessageId,
+    simulated: isMock,
+  };
 }

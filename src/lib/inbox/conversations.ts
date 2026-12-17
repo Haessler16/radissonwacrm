@@ -1,4 +1,5 @@
 import type { Conversation, Contact, Tag } from "@/types";
+import { toHotelStatus } from "@/lib/hotel/conversations";
 
 /**
  * Conversation select that embeds the contact plus its tags, so the Inbox
@@ -25,7 +26,7 @@ export function normalizeConversation(raw: RawConversation): Conversation {
   if (!rawContact) return raw as Conversation;
 
   const { contact_tags, ...contact } = rawContact;
-  return {
+  return withHotelDefaults({
     ...raw,
     contact: {
       ...contact,
@@ -33,6 +34,18 @@ export function normalizeConversation(raw: RawConversation): Conversation {
         .map((ct) => ct.tags)
         .filter((t): t is Tag => t != null),
     },
+  });
+}
+
+/** Fill hotel columns when an older row or a realtime payload omits them. */
+export function withHotelDefaults(conversation: Conversation): Conversation {
+  return {
+    ...conversation,
+    department: conversation.department ?? "reception",
+    category: conversation.category ?? "other",
+    hotel_status:
+      conversation.hotel_status ?? toHotelStatus(conversation.status),
+    priority: conversation.priority ?? "normal",
   };
 }
 
